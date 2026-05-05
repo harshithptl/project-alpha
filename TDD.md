@@ -1,711 +1,431 @@
 # Project Alpha — Technical Design Document (TDD)
 
-**Version:** 0.2 (C++26 — High-Performance Systems Engineering)
+**Version:** 0.3 (Living Document — Updated Post-Implementation)
 **Author:** Lead Developer
 **Date:** 2026-05-04
-**Status:** Awaiting review before any code is written
+**Status:** Engine v1 shipped. Next: TrueData parser → backtesting engine → iron butterfly strategy.
+
+---
+
+## Implementation Status
+
+| Component | Status | Notes |
+|---|---|---|
+| HTTP layer (libcurl RAII) | ✅ Done | `src/http/curl_http_client.cpp` |
+| Kite Connect auth + session cache | ✅ Done | `src/auth/kite/` — SHA-256 checksum, `.session.json` |
+| Instrument registry (SQLite WAL) | ✅ Done | `src/registry/` — STRICT tables, batch upsert |
+| Candle fetcher (`KiteFetcher`) | ✅ Done | `src/fetcher/kite_fetcher.cpp` — 1-min OHLCV+OI |
+| CLI: `auth` | ✅ Done | Interactive OAuth — paste request_token from browser |
+| CLI: `sync-instruments` | ✅ Done | Downloads NFO CSV, archives to `data/instruments/`, upserts registry |
+| CLI: `fetch-daily` | ✅ Done | All active NIFTY expiries for a date; idempotent `.tmp`→`.csv` rename |
+| CLI: `fetch-chain` | ✅ Done | Single expiry, custom date range |
+| CLI: `test-fetch` | ✅ Done | Smoke test — NIFTY 50 index candles |
+| Retry logic | ✅ Done | `fetch_with_retry()` — 3 retries, 1s→2s→4s exponential backoff |
+| Idempotent output | ✅ Done | `.tmp` file + atomic rename; skip completed `.csv` files |
+| TrueData CSV parser | ⬜ Next | Parse historical data from TrueData (see §TrueData below) |
+| NIFTY spot price capture | ⬜ Next | Token 256265; needed for ATM strike selection |
+| Backtesting engine (C++) | ⬜ Planned | Load option chain + spot; simulate iron butterfly |
+| Iron butterfly strategy | ⬜ Planned | 0DTE Tuesday, ATM sell + OTM wings |
+| Parquet storage (Phase 3) | ⬜ Planned | Replace CSV; ~5-10x compression, mmap-friendly |
+| Gap detection | ⬜ Planned | Scan for missing bars across TrueData + Kite data |
 
 ---
 
 ## 1. Mission Statement
 
-Build a **high-performance, crash-resilient ingestion engine in C++26** that archives 1-minute OHLC data for the complete Nifty 50 option chain — every active CE and PE strike — historically from January 2020 through the present, and then maintains that archive via a nightly sync triggered by system cron.
+Build a **high-performance, crash-resilient C++26 engine** that archives 1-minute OHLCV+OI data for the complete Nifty 50 option chain — every active CE and PE strike — and maintains that archive via a daily sync triggered after Indian market close.
 
-The engine is written entirely in C++. No Python. No scripting glue. The output is a structured Parquet archive that feeds a downstream C++ analytics engine via `mmap`.
+**Data sources:**
+- **History (2020 → present):** TrueData — paid vendor CSV export. One file per instrument, 1-minute bars, sparse format.
+- **Daily incremental (today forward):** Zerodha Kite Connect REST API. Fetched once per day after market close.
 
-**Design philosophy:** Every component is written to production systems standards — RAII throughout, no raw owning pointers, zero-copy where the data path allows it, and explicit error handling with no silent failures.
+**Design philosophy:** Every component is written to production systems standards — RAII throughout, no raw owning pointers, `std::expected<T,E>` for error propagation, no silent failures.
 
 ---
 
-## 2. The Three Hard Problems
+## 2. Data Sources
 
-### 2.1 Problem A — Instrument Token Time-Travel
+### 2.1 Zerodha Kite Connect (Daily Incremental)
 
-**The constraint:** Zerodha's instruments endpoint only returns *currently live* contracts. An NIFTY 17500 CE that expired in March 2021 no longer appears. You need its `instrument_token` to call `historical_data`. Without the token, you cannot pull the data.
+Zerodha's `historical_data` endpoint is used exclusively for **daily top-up** — fetching the most recent trading day's 1-minute candles after market close. It is not used for historical backfill.
 
-**Why this is hard:** Zerodha assigns tokens at contract creation. The token for `NIFTY25MAR2117500CE` was valid only during that contract's lifetime. No live API call today will return it.
+**API details:**
+- **Cost:** ₹500/month (reduced from ₹2000 previously)
+- **Rate limit:** 3 historical API requests per second
+- **Date format:** IST strings — `"YYYY-MM-DD HH:MM:SS"` — the API interprets inputs as IST
+- **Candle response:** 6 fields (timestamp, open, high, low, close, volume) + OI as 7th field for F&O
+- **Instrument token problem:** Tokens are only available in the live NFO instruments list; expired contracts disappear. Solved by archiving daily NFO snapshots via `sync-instruments`
 
-**The Solution — Instrument Master Archive (IMA):**
+**NIFTY option chain specifics:**
+- **Weekly expiry day: Tuesday** (changed from Thursday in late 2024)
+- Index token: 256265 (NIFTY 50 spot)
+- Active expiries per day: typically 15–20 (nearest weekly + monthlies + quarterly)
+- Strikes per expiry: 100–200 CE+PE pairs
+- Total tokens per daily fetch: ~788 for a full run (observed on 2026-05-04)
 
-Zerodha publishes a publicly accessible NFO instruments CSV daily:
+**Daily workflow:**
+```bash
+# Indian market closes 15:30 IST ≈ 05:00 EST
+cd ~/Personal/project-alpha && \
+caffeinate -i ./build/alpha-ingest sync-instruments && \
+caffeinate -i ./build/alpha-ingest fetch-daily $(date +%Y-%m-%d)
 ```
-GET https://api.kite.trade/instruments/NFO
+
+`caffeinate -i` is a macOS built-in that prevents the system from idle-sleeping during the run.
+
+**Output:** `data/chains/<expiry>_<date>.csv` — one file per active expiry per date.
+
 ```
-This requires no authentication. It returns all current and upcoming NFO contracts with their tokens, symbols, strikes, expiries, and lot sizes.
-
-**Phase 1 — Forward archiving (starts immediately):**
-
-A cron job runs the `alpha-sync --snapshot-instruments` subcommand daily at **09:15 IST** and writes:
+tradingsymbol,instrument_token,strike,type,timestamp_ms,open,high,low,close,volume,oi
+NIFTY26MAY24000CE,12345678,24000,CE,1746340500000,185.0,190.5,183.0,188.5,1200,45000
 ```
-data/instruments/NFO/YYYYMMDD.csv
+
+`timestamp_ms` is UTC epoch milliseconds. In Python: `pd.to_datetime(ts, unit='ms', utc=True)`.
+
+---
+
+### 2.2 TrueData (Historical — 2020 → Present)
+
+TrueData provides the full NIFTY option chain history as CSV exports. This is the authoritative source for backtesting.
+
+**File naming convention:**
 ```
-Each snapshot is ~5 MB. ~1,250 snapshots over 5 years ≈ 6 GB. This is the ground truth going forward.
-
-**Phase 2 — Historical bootstrapping (2020–present):**
-
-For contracts that expired before today, we need dated copies from those periods. Three sources ranked by reliability:
-
-| Source | Reliability | Effort |
-|--------|-------------|--------|
-| NSE Bhavcopy cross-reference | High | Medium |
-| Community-maintained NFO token archives | Medium | Low |
-| Third-party data vendors (TrueData) | High | Paid |
-
-**Recommended: NSE Bhavcopy.**
-
-NSE publishes daily option chain snapshots at:
+{underlying}{YYMMDD}{strike}{type}.csv
 ```
-https://archives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_YYYYMMDD_F_0000.csv.zip
+Examples:
+- `NIFTY22112417350CE.csv` → NIFTY, expiry 24-Nov-2022, strike 17350, CE
+- `NIFTY22112418000PE.csv` → NIFTY, expiry 24-Nov-2022, strike 18000, PE
+
+Parsing the filename:
+- `underlying` = first alphabetic prefix (`NIFTY`)
+- `YYMMDD` = next 6 digits — expiry date in YY-MM-DD format (221124 = 2022-11-24)
+- `strike` = next run of digits until the type suffix (`17350`)
+- `type` = last 2 chars (`CE` or `PE`)
+
+**File format (no header row):**
 ```
-These files contain every option contract traded on any given day, including the full `tradingsymbol`. Since Zerodha's `tradingsymbol` for NFO is deterministic (e.g., `NIFTY25MAR2117500CE`), we:
-1. Parse NSE bhavcopy to get every `(symbol, expiry, strike, type)` that traded on date D.
-2. Cross-reference against the nearest archived `instruments/NFO/YYYYMMDD.csv`.
-3. Build a unified `token_registry` table in SQLite.
+YYYYMMDD,HH:MM,open,high,low,close,volume,oi
+20221006,09:24,523.95,526.00,523.95,526.00,202,100
+20221006,09:29,526.00,527.95,525.00,526.90,186,100
+```
 
-**Critical assumption (must verify before coding):** Zerodha's `historical_data` endpoint accepts tokens for *expired* contracts and returns their historical candles. The token remains valid for lookups even after the contract expires. This is confirmed by the KiteConnect community but must be tested with a known expired token before Layer 1 is coded.
+| Column | Type | Notes |
+|---|---|---|
+| date | `YYYYMMDD` | IST calendar date |
+| time | `HH:MM` | IST wall-clock time of candle open |
+| open | float | |
+| high | float | |
+| low | float | |
+| close | float | |
+| volume | int | Contracts traded (NIFTY lot size = 75 currently; was 50 pre-2024) |
+| oi | int | Open interest at candle close |
 
-**Token Registry Schema (SQLite, WAL mode):**
+**Key properties:**
+- **Sparse:** missing minutes simply absent — not zero-filled. A file may have 10 rows or 370 rows depending on liquidity.
+- **IST timestamps:** same timezone convention as Kite API.
+- **No header row.**
+- **Gap between rows is meaningful:** missing bar = zero trades that minute (far OTM or illiquid).
+
+---
+
+## 3. Instrument Token Problem (Solved)
+
+**The constraint:** Zerodha's instruments endpoint only returns *currently live* contracts. Expired contracts disappear. You need an instrument token to call `historical_data`.
+
+**Solution — Daily NFO archive:**
+
+`sync-instruments` downloads `GET https://api.kite.trade/instruments/NFO` (no auth required) daily after market open and:
+1. Archives a copy to `data/instruments/YYYYMMDD.csv`
+2. Upserts all NIFTY option contracts into `data/registry.db` (SQLite WAL)
+
+Because tokens are captured every day they are live, the registry accumulates a complete historical token map. An NIFTY strike that expired last month still has its token in the registry.
+
+**Token Registry Schema (implemented, SQLite STRICT + WAL):**
 ```sql
-CREATE TABLE token_registry (
-    instrument_token    INTEGER PRIMARY KEY,
+CREATE TABLE instruments (
     tradingsymbol       TEXT    NOT NULL,
-    name                TEXT    NOT NULL,  -- 'NIFTY'
-    expiry              TEXT    NOT NULL,  -- 'YYYY-MM-DD'
+    exchange            TEXT    NOT NULL,
+    instrument_token    INTEGER NOT NULL,
+    name                TEXT    NOT NULL,
+    expiry              TEXT    NOT NULL,
     strike              REAL    NOT NULL,
-    instrument_type     TEXT    NOT NULL,  -- 'CE' or 'PE'
+    instrument_type     TEXT    NOT NULL,
     lot_size            INTEGER,
-    archived_on         TEXT    NOT NULL   -- 'YYYY-MM-DD' when token was captured
+    last_seen           TEXT    NOT NULL,
+    PRIMARY KEY (tradingsymbol, exchange)
 ) STRICT;
 
-CREATE INDEX idx_lookup ON token_registry(name, expiry, strike, instrument_type);
-CREATE INDEX idx_expiry  ON token_registry(expiry);
+CREATE INDEX idx_expiry ON instruments(name, expiry, instrument_type);
 ```
 
-`STRICT` mode enforces column types at the SQLite level — no silent type coercion in data you will later mmap into typed C++ structs.
-
-SQLite WAL mode is enabled on open: `PRAGMA journal_mode=WAL;`. This allows concurrent readers while the bootstrap writer is running.
+`last_seen` is updated on every `sync-instruments` run; the primary key is `(tradingsymbol, exchange)` — not `instrument_token` — because tokens can theoretically be reassigned but tradingsymbols are deterministic.
 
 ---
 
-### 2.2 Problem B — Batching 100+ Strikes Without Getting Blocked
+## 4. Rate Limiting and Retry
 
-**The constraint:** Zerodha allows **3 historical API requests per second**. With 100–200 active strikes per expiry, a naive sequential loop wastes throughput and risks triggering abuse detection.
+**Current implementation (serial with sleep):**
 
-**The key insight — 60-day windows eliminate most multi-call overhead:**
+`fetch_with_retry()` issues requests sequentially with a 350ms inter-request delay to stay under the 3 req/s limit. On failure:
+- `is_retryable()` errors (curl timeout = error 28, HTTP 5xx, HTTP 429): retry up to 3 times with 1s→2s→4s exponential backoff
+- Non-retryable errors: logged, counted as `failed`; fetch continues to next instrument
 
-Zerodha's `historical_data` for `interval=minute` allows up to **60 calendar days per request**. Option contracts live for:
-- Monthly expiry: ~31 calendar days
-- Weekly expiry: ~7 calendar days
+Idempotency: each expiry output file follows the pattern:
+```
+data/chains/<expiry>_<date>.csv       ← completed, skip on re-run
+data/chains/<expiry>_<date>.csv.tmp   ← partial, deleted and re-fetched
+```
 
-Both fit inside a single 60-day window. This means **1 API call per instrument** pulls its entire lifetime of 1-minute data. The problem collapses from potentially hundreds of requests per instrument to one.
+**Planned (Phase 2):** Replace serial loop with `curl_multi` for concurrent requests, proper token-bucket rate limiter (lock-free CAS), and per-day call budget tracking in SQLite.
 
-**Load estimate:**
+---
 
-| Parameter | Value |
-|---|---|
-| Monthly expiries (2020–2026) | ~72 |
-| Weekly expiries (2020–2026) | ~312 |
-| Avg strikes per expiry (CE+PE) | ~120 |
-| Total instrument-expiry combos | ~46,000 |
-| API calls (1 per instrument) | ~46,000 |
-| Sustained throughput (3/s with jitter) | ~2.7 effective calls/s |
-| Estimated wall time | **~17,000s ≈ 4.7 hours** |
+## 5. IST Timezone Handling
 
-4.7 hours for a complete 6-year historical backfill, resumable from any point.
+**The invariant:** All timestamps on disk are **UTC unix milliseconds (int64)**. All market-hours logic operates in IST (UTC+5:30).
 
-**Rate Limiter Design — Lock-Free Token Bucket:**
+**Implementation:** IST is a **fixed UTC+5:30 offset** — no DST, no IANA database required.
 
 ```cpp
-// token_bucket.hpp
-class TokenBucket {
-    std::atomic<double>                          tokens_;
-    double                                       capacity_;
-    double                                       refill_rate_;   // per second
-    std::atomic<std::chrono::steady_clock::time_point::rep> last_refill_ticks_;
-    std::mt19937                                 rng_;
-    std::uniform_int_distribution<int>           jitter_dist_;   // ms
-
-public:
-    TokenBucket(double capacity, double rate, int jitter_min_ms, int jitter_max_ms);
-
-    // Blocks until a token is available, then applies jitter.
-    // Thread-safe. Called once per API request.
-    void acquire();
-};
+// src/utils/timezone.hpp
+inline constexpr auto kISTOffset = std::chrono::hours{5} + std::chrono::minutes{30};
 ```
 
-The `acquire()` implementation uses a CAS loop on `tokens_` — no mutex, no OS-level blocking until a sleep is genuinely needed. This keeps the fetch threads lean even when running multiple concurrent requests.
+All timezone functions use plain chrono arithmetic with this constant. `std::chrono::locate_zone` / `zoned_time` are intentionally avoided — LLVM 22 does not expose these APIs on macOS without a system timezone database, and the fixed-offset approach is simpler and more portable.
 
-**libcurl multi interface — concurrent requests up to the rate cap:**
-
-Rather than a single serial loop (`fetch → sleep → fetch → sleep`), we use libcurl's `curl_multi` interface. This allows N sockets to be in-flight simultaneously. With a 3 req/s cap, we keep **3 handles active concurrently** — as each completes, the rate limiter gates the next one.
-
-```
-Thread model:
-  Main thread:   drives curl_multi_perform(), dispatches completed responses
-  Writer thread: receives completed candle batches via lock-free SPSC queue,
-                 writes to Parquet buffers
-  
-  No per-request threads. No thread pools. One event loop.
-```
-
-This is the standard pattern in production HTTP feed handlers. It maximizes throughput without over-threading.
-
-**Batching Loop (pseudocode, expiry-centric):**
-
-```
-for each expiry_date in sorted(all_expiry_dates):        // ~384 iterations
-    strikes = token_registry.get_strikes(expiry_date)    // ~120 instruments
-    for each (token, strike, type) in strikes:
-        if checkpoint.already_fetched(token): continue
-        rate_limiter.acquire()                           // blocks to enforce 3/s
-        curl_multi.add_handle(build_request(token, expiry_window))
-    
-    curl_multi.run_until_all_complete()
-    
-    storage.flush_expiry(expiry_date, staging_buffer)    // 1 Parquet write
-    staging_buffer.clear()
-```
-
-**Anti-Blocking Safeguards:**
-
-1. **Jitter:** Random 50–150ms delay per request via `TokenBucket::acquire()`. Mechanical 333ms cadence looks like a bot.
-2. **Exponential backoff:** On HTTP 429: wait 2s. On second 429: 8s. On third: 30s + log warning.
-3. **Daily call budget tracking:** Checkpoint DB logs call count per calendar day. Alert if approaching 50,000/day.
-4. **Session validation:** Before each run, verify the access token is valid; abort with a clear error message if not.
-
-**Checkpoint Store (SQLite, same DB as token registry):**
-```sql
-CREATE TABLE fetch_log (
-    instrument_token  INTEGER PRIMARY KEY REFERENCES token_registry(instrument_token),
-    fetched_at        TEXT     NOT NULL,  -- ISO8601 UTC
-    row_count         INTEGER  NOT NULL,
-    status            TEXT     NOT NULL   -- 'ok' | 'empty' | 'holiday' | 'error'
-) STRICT;
-
-CREATE TABLE daily_call_budget (
-    date       TEXT    PRIMARY KEY,  -- 'YYYY-MM-DD'
-    call_count INTEGER NOT NULL DEFAULT 0
-) STRICT;
-```
-
-On any crash or restart, the outer loop skips tokens with `status = 'ok'` or `status = 'empty'`. The backfill is fully idempotent.
+Key functions in `src/utils/timezone.hpp`:
+- `parse_kite_timestamp()` — parses `"2017-12-15T09:15:00+0530"` → UTC epoch ms
+- `to_kite_date_str()` — UTC `time_point` → `"YYYY-MM-DD HH:MM:SS"` (IST string for Kite API)
+- `parse_login_expiry()` — parses login_time IST string → session expiry UTC time_point (06:00 IST next day)
+- `session_bounds()` — given a `year_month_day`, returns open (09:15 IST) and close (15:30 IST) as UTC ms
 
 ---
 
-### 2.3 Problem C — Data Schema and Directory Structure
+## 6. Auth Flow
 
-**The constraint:** One file per strike per day produces:
-```
-46,000 instruments × ~22 avg trading days = ~1,000,000 files
-```
-Most filesystems degrade above ~10,000 entries per directory. `stat()` and `readdir()` become measurably slow, which matters when the C++ reader is doing `mmap` lookups.
-
-**The Solution — Expiry-Centric Parquet files:**
-
-One Parquet file per expiry contains **all strikes (CE and PE)** for that expiry. The entire option chain for a given expiry is one self-contained, sorted, compressed file.
+Option A (implemented — interactive paste):
 
 ```
-data/
-├── instruments/
-│   └── NFO/
-│       ├── 20200102.csv
-│       └── ...                           # ~1,250 daily snapshots
-│
-├── registry.sqlite                       # token_registry + fetch_log + call_budget
-│
-├── calendar/
-│   ├── nse_holidays_2020.json
-│   ├── nse_holidays_2021.json
-│   └── ...
-│
-└── raw/
-    └── NIFTY/
-        └── options/
-            ├── monthly/
-            │   ├── 2020/
-            │   │   ├── expiry_2020-01-30.parquet
-            │   │   └── ...               # 12 files/year
-            │   ├── 2021/ ... 2026/
-            └── weekly/
-                ├── 2020/
-                │   ├── expiry_2020-01-02.parquet
-                │   └── ...               # ~52 files/year
-                ├── 2021/ ... 2026/
-```
-
-**File count:** ~84 monthly + ~364 weekly + ~1,250 instrument snapshots = **~1,700 files total**, spread across leaf directories of <60 files each. No directory ever saturates.
-
-**Parquet Schema (per expiry file):**
-
-```
-Column             Arrow type         Notes
-─────────────────────────────────────────────────────────────────────
-timestamp          int64              Unix epoch milliseconds, UTC
-strike             float32            e.g., 17500.0
-option_type        dictionary<int8,   'CE' or 'PE', dictionary-encoded
-                     utf8>            (saves ~4 bytes/row vs. raw string)
-open               float32
-high               float32
-low                float32
-close              float32
-volume             int32              contracts in this 1-min candle
-oi                 int32              open interest at candle close
-instrument_token   int32              Zerodha token (traceability)
-```
-
-**Parquet write configuration:**
-- Compression: **Zstd level 3** — better ratio than Snappy, fast enough for streaming mmap reads
-- Row group size: **131,072 rows** (128K, aligns to typical mmap page granularity)
-- Sort order within file: `(strike ASC, option_type ASC, timestamp ASC)` — makes per-strike time-series reads physically sequential; the C++ reader can binary-search to the right strike and then scan forward linearly
-- Column encoding: `DELTA_BINARY_PACKED` for `timestamp` and `volume` (monotone integer sequences compress extremely well); `PLAIN_DICTIONARY` for `option_type`
-
-**Storage estimate:**
-- Monthly expiry: ~120 strikes × 22 days × 375 candles = ~990,000 rows → ~2 MB compressed
-- Weekly expiry: ~120 strikes × 5 days × 375 candles = ~225,000 rows → ~0.5 MB compressed
-- Total archive (2020–2026): ~(84 × 2MB) + (364 × 0.5MB) ≈ **~350 MB**
-
-350 MB for a complete 6-year 1-minute option chain archive.
-
----
-
-## 3. System Architecture
-
-```
-┌──────────────────────────────────────────────────────────────────────────┐
-│                  Project Alpha — C++26 Ingestion Engine                  │
-│                                                                          │
-│  ┌──────────────────┐    ┌──────────────────┐    ┌──────────────────┐   │
-│  │  Layer 0         │    │  Layer 1          │    │  Layer 2         │   │
-│  │  Instrument      │    │  Fetch Engine     │    │  Storage         │   │
-│  │  Master Manager  │───▶│  (libcurl multi)  │───▶│  Manager         │   │
-│  └──────────────────┘    └──────────────────┘    └──────────────────┘   │
-│          │                        │                        │             │
-│          ▼                        ▼                        ▼             │
-│   registry.sqlite          fetch_log (SQLite)      raw/NIFTY/options/   │
-│   (token map)              call_budget (SQLite)     (Parquet, Zstd-3)   │
-│                                                                          │
-│  ┌───────────────────────────────────────────────────────────────────┐  │
-│  │  Layer 3 — Orchestrator (CLI binary: alpha-ingest)                │  │
-│  │  Subcommands: backfill | daily-sync | dry-run | gap-report        │  │
-│  │  Scheduling: system crontab (not internal timer)                  │  │
-│  └───────────────────────────────────────────────────────────────────┘  │
-└──────────────────────────────────────────────────────────────────────────┘
-```
-
-**Layer 0 — Instrument Master Manager**
-- `InstrumentMasterManager` — downloads and archives daily NFO CSV via `CurlClient`
-- `TokenRegistry` — RAII SQLite wrapper; exposes `get_token()` and `get_active_strikes(expiry)`
-- `BootstrapLoader` — parses NSE bhavcopy CSV files to populate `token_registry` for historical dates
-
-**Layer 1 — Fetch Engine**
-- `CurlClient` — RAII wrapper around `CURL*`, handles connect/read timeouts, gzip decompression
-- `CurlMultiDriver` — owns the `CURLM*` handle; drives `curl_multi_perform()` event loop; dispatches completed responses to a lock-free SPSC queue
-- `TokenBucket` — enforces ≤3 req/s with jitter; lock-free CAS loop
-- `KiteFetcher` — constructs `historical_data` request URLs, parses simdjson response into `CandleRecord` structs
-
-**Layer 2 — Storage Manager**
-- `ParquetExpirySink` — Arrow `RecordBatchBuilder` backed; accumulates rows for one expiry, flushes to disk as a single sorted, compressed Parquet file
-- `SchemaRegistry` — defines the canonical Arrow schema; validates incoming batches at write time
-
-**Layer 3 — Orchestrator**
-- CLI binary `alpha-ingest` with subcommands parsed via a minimal argument parser
-- `BackfillJob` — date-range loop, expiry-centric, reads from config
-- `DailySyncJob` — pulls current-day data for all active strikes after market close
-- Invoked by **system crontab** — no internal scheduler, no background daemon
-
----
-
-## 4. C++ Dependency Stack
-
-| Library | Purpose | Why this one |
-|---------|---------|-------------|
-| `libcurl` | HTTPS REST client | Industry standard; handles TLS, gzip, keepalive, multi interface |
-| `simdjson` | JSON parsing | Fastest parser available; SIMD-vectorized; on-demand API is zero-copy |
-| `libarrow` + `libparquet` | Parquet I/O | Apache Arrow C++ is the canonical implementation; same format the C++ reader will mmap |
-| `sqlite3` | Token registry + checkpoint | Single file, zero configuration, WAL for concurrent access |
-| `spdlog` | Structured logging | Header-only, lock-free async sink, zero overhead macros |
-| `toml++` | Config file parsing | Header-only TOML; type-safe, no exceptions needed |
-| `cpp-httplib` | Mini local HTTP server (auth only) | Header-only; used once during OAuth callback, not in hot path |
-
-**Build system:** CMake 3.25+ with `FetchContent` or **vcpkg** for dependency management.
-
-**C++ standard:** C++26. Key features used:
-- `std::chrono` with timezone support (`std::chrono::zoned_time`, `locate_zone`) — §7
-- `std::expected<T, E>` for error propagation (no exceptions in hot path)
-- `std::span` for zero-copy buffer views into curl response data
-- `std::atomic` with `memory_order` annotations for the lock-free rate limiter
-- Structured bindings and ranges throughout
-
-**Compile flags (release):**
-```
--std=c++26 -O3 -march=native -DNDEBUG -fno-rtti
-```
-`-march=native` enables auto-vectorization and lets simdjson use the widest available SIMD ISA (AVX-512 on supported hardware).
-
----
-
-## 5. C++26 Project Structure
-
-```
-project-alpha/
-├── CMakeLists.txt
-├── vcpkg.json                    # dependency manifest
-├── vcpkg-configuration.json
-├── config.toml                   # committed — no secrets
-├── .env.example                  # template — never commit .env
-├── TDD.md
-│
-├── data/                         # gitignored
-│   ├── instruments/NFO/
-│   ├── calendar/
-│   ├── raw/NIFTY/options/
-│   └── registry.sqlite
-│
-├── src/
-│   ├── main.cpp                  # CLI entry: parses subcommand, dispatches
-│   │
-│   ├── auth/
-│   │   ├── kite_auth.hpp         # AuthSession struct, token lifecycle
-│   │   └── kite_auth.cpp         # OAuth flow (see §6)
-│   │
-│   ├── http/
-│   │   ├── curl_client.hpp       # RAII CURL* wrapper, std::expected errors
-│   │   ├── curl_client.cpp
-│   │   ├── curl_multi_driver.hpp # CURLM* event loop, SPSC dispatch
-│   │   └── curl_multi_driver.cpp
-│   │
-│   ├── fetcher/
-│   │   ├── token_bucket.hpp      # lock-free rate limiter
-│   │   ├── token_bucket.cpp
-│   │   ├── kite_fetcher.hpp      # historical_data request builder + response parser
-│   │   └── kite_fetcher.cpp
-│   │
-│   ├── registry/
-│   │   ├── token_registry.hpp    # SQLite-backed; TokenRecord, get_token(), get_strikes()
-│   │   ├── token_registry.cpp
-│   │   └── bootstrap_loader.hpp  # NSE bhavcopy CSV → token_registry
-│   │
-│   ├── storage/
-│   │   ├── parquet_expiry_sink.hpp   # Arrow RecordBatchBuilder per expiry
-│   │   ├── parquet_expiry_sink.cpp
-│   │   └── schema.hpp                # canonical Arrow schema definition
-│   │
-│   ├── orchestrator/
-│   │   ├── backfill.hpp          # historical backfill loop
-│   │   ├── backfill.cpp
-│   │   ├── daily_sync.hpp        # post-market daily sync
-│   │   └── daily_sync.cpp
-│   │
-│   └── utils/
-│       ├── env_loader.hpp        # .env KEY=VALUE parser (~30 lines)
-│       ├── config.hpp            # toml++ config loader, typed structs
-│       ├── timezone.hpp          # IST ↔ UTC helpers using std::chrono
-│       ├── trading_calendar.hpp  # holiday-aware date iteration
-│       └── gap_detector.hpp      # post-run missing-bar report
-│
-└── tests/
-    ├── CMakeLists.txt
-    ├── test_token_bucket.cpp
-    ├── test_timezone.cpp
-    ├── test_trading_calendar.cpp
-    ├── test_gap_detector.cpp
-    └── test_parquet_sink.cpp
-```
-
----
-
-## 6. The Auth Flow in C++ (The Only Genuinely Tricky Part)
-
-Kite Connect uses a browser-based OAuth flow. This is the one area where C++ requires explicit design work that Python abstracts away.
-
-**Step 1 — Generate login URL:**
-```cpp
-std::string login_url =
-    "https://kite.zerodha.com/connect/login?api_key=" + api_key + "&v=3";
-```
-
-**Step 2 — Open browser and catch redirect:**
-
-The login URL sends the user to Zerodha's login page. After authentication, Zerodha redirects to your configured `redirect_url` with a `?request_token=XXXXX` query parameter.
-
-Two implementations — choose one:
-
-**Option A (Development / recommended for this project):**
-
-Print the login URL to stdout. The user opens it in a browser, logs in, and pastes back the `request_token` that appears in the redirect URL. The binary reads it from stdin.
-
-```
-$ alpha-ingest auth
+$ ./build/alpha-ingest auth
 Open this URL in your browser:
   https://kite.zerodha.com/connect/login?api_key=abc123&v=3
 
 After login, paste the request_token from the redirect URL: _______
 ```
 
-This is simple, stateless, and requires no network listener. The access token is written to `.env`. This only needs to happen once per day (tokens expire at midnight IST).
+Token exchange: `POST /session/token` with `checksum = SHA256(api_key + request_token + api_secret)`. Access token cached in `data/.session.json`.
 
-**Option B (Automated flow for unattended operation):**
-
-Spawn a temporary HTTP server on `127.0.0.1:5000` using `cpp-httplib` (header-only). Configure Zerodha's redirect URL to `http://127.0.0.1:5000/callback`. The server catches the one request, extracts `request_token`, and shuts down.
-
-```cpp
-httplib::Server svr;
-std::string request_token;
-svr.Get("/callback", [&](const httplib::Request& req, httplib::Response& res) {
-    request_token = req.get_param_value("request_token");
-    res.set_content("Login successful. You may close this tab.", "text/plain");
-    svr.stop();
-});
-svr.listen("127.0.0.1", 5000);
-// request_token is now populated
-```
-
-**Step 3 — Exchange for access token:**
-```
-POST https://api.kite.trade/session/token
-Body: api_key=X&request_token=Y&checksum=SHA256(api_key + request_token + api_secret)
-Response JSON: { "data": { "access_token": "ZZZZ", ... } }
-```
-
-The checksum is `SHA256(api_key || request_token || api_secret)` — use OpenSSL's `EVP_Digest` (already linked via libcurl's TLS).
-
-**Step 4 — Persist:**
-Write `KITE_ACCESS_TOKEN=ZZZZ` to `.env`. All subsequent subcommands read it from there. The daily cron re-runs `alpha-ingest auth` (Option A) at startup if the token is expired or missing.
+Session expiry: tokens expire at **06:00 IST** the following day (Zerodha regulatory requirement). `parse_login_expiry()` computes this from the `login_time` field in the session response.
 
 ---
 
-## 7. IST Timezone Handling
+## 7. Build System (macOS arm64)
 
-**The invariant:** All timestamps on disk are **UTC unix milliseconds (int64)**. All market-hours logic operates in **`Asia/Kolkata` (UTC+5:30)**. Never store a naive datetime.
+Four fixes were required to build cleanly with Homebrew LLVM 22 + cmake 4.2.3:
 
-**Zerodha API behavior:** `historical_data` accepts `from` and `to` as ISO 8601 strings. Undocumented but community-confirmed: it interprets them as **IST**. Passing UTC strings without conversion shifts your window by 5h30m and silently returns wrong data.
-
-**C++20 chrono — the right tool (no third-party date library needed):**
-
-```cpp
-// timezone.hpp
-#include <chrono>
-
-namespace alpha::tz {
-
-inline const std::chrono::time_zone* IST() {
-    static const auto* z = std::chrono::locate_zone("Asia/Kolkata");
-    return z;
-}
-
-// Convert a naive IST datetime (from Zerodha JSON) to UTC epoch milliseconds.
-// Input: "2021-03-25 09:15:00"
-inline int64_t ist_string_to_utc_ms(std::string_view s) {
-    using namespace std::chrono;
-    // parse into local_time, attach IST zone, convert to sys_time
-    local_seconds tp;
-    std::istringstream ss{std::string(s)};
-    ss >> parse("%Y-%m-%d %H:%M:%S", tp);
-    zoned_time<seconds> zt{IST(), tp};
-    return duration_cast<milliseconds>(zt.get_sys_time().time_since_epoch()).count();
-}
-
-// Build an IST datetime string for the Kite API from a UTC epoch milliseconds value.
-inline std::string utc_ms_to_ist_api_string(int64_t utc_ms) {
-    using namespace std::chrono;
-    auto tp = sys_time<milliseconds>{milliseconds{utc_ms}};
-    zoned_time<seconds> zt{IST(), floor<seconds>(tp)};
-    return std::format("{:%Y-%m-%d %H:%M:%S}", zt.get_local_time());
-}
-
-// Market session boundaries in UTC milliseconds for a given IST date.
-inline std::pair<int64_t,int64_t> session_window_utc_ms(std::chrono::year_month_day ymd) {
-    using namespace std::chrono;
-    auto open  = local_days{ymd} + hours{9}  + minutes{15};
-    auto close = local_days{ymd} + hours{15} + minutes{30};
-    return {
-        ist_string_to_utc_ms(std::format("{:%Y-%m-%d} 09:15:00", local_days{ymd})),
-        ist_string_to_utc_ms(std::format("{:%Y-%m-%d} 15:30:00", local_days{ymd}))
-    };
-}
-
-} // namespace alpha::tz
-```
-
-`std::chrono::locate_zone("Asia/Kolkata")` is standard C++20. It reads from the system's IANA timezone database (`/usr/share/zoneinfo` on Linux/macOS). No `pytz`, no third-party library.
+1. **LLVM 22 availability guards** — `from_chars` (float) and chrono APIs annotated as requiring macOS 26. Fixed: `-D_LIBCPP_DISABLE_AVAILABILITY`.
+2. **LLVM/Apple libc++ ABI mismatch** — compiled against LLVM 22 headers but linked Apple's older runtime → `__hash_memory` undefined. Fixed: `-L/opt/homebrew/opt/llvm/lib/c++ -Wl,-rpath,...`.
+3. **cmake 4.2.3 `FindThreads` failure** — `CMAKE_OSX_SYSROOT` empty in `try_compile`. Fixed: `execute_process(xcrun --show-sdk-path)` at top of CMakeLists.txt.
+4. **Generator expressions with spaces** — `$<$<CONFIG:Debug>:-O0 -g3 ...>` passed as one token. Fixed: each flag in its own `$<$<CONFIG:Debug>:flag>`.
 
 ---
 
-## 8. Market Holidays
+## 8. Project Structure (Current)
 
-Zerodha returns an empty JSON array (not an error) for holidays. Without holiday awareness, the gap detector will spuriously flag every holiday as 375 missing bars per instrument.
-
-**NSE Holiday Calendar storage:**
 ```
-data/calendar/nse_holidays_YYYY.json   // array of "YYYY-MM-DD" strings
+project-alpha/
+├── CMakeLists.txt
+├── vcpkg.json
+├── .clangd
+├── .env.example
+├── TDD.md
+│
+├── src/
+│   ├── main.cpp                      # CLI: auth, sync-instruments, fetch-daily, fetch-chain, test-fetch
+│   ├── auth/kite/
+│   │   ├── kite_auth_flow.{hpp,cpp}  # OAuth flow — browser login + SHA-256 checksum
+│   │   └── kite_session_provider.{hpp,cpp}  # Session cache (.session.json)
+│   ├── fetcher/
+│   │   └── kite_fetcher.{hpp,cpp}    # historical_data request + simdjson response parser
+│   ├── http/
+│   │   └── curl_http_client.{hpp,cpp} # RAII CURL* wrapper, std::expected errors
+│   ├── registry/
+│   │   ├── instruments_fetcher.{hpp,cpp}  # Download + archive NFO CSV
+│   │   └── token_registry.{hpp,cpp}       # SQLite-backed token lookup
+│   └── utils/
+│       ├── env_loader.hpp            # .env KEY=VALUE parser
+│       ├── sha256.{hpp,cpp}          # OpenSSL EVP_Digest wrapper
+│       └── timezone.hpp              # IST ↔ UTC using fixed kISTOffset
+│
+└── data/                             # gitignored
+    ├── .session.json                 # Cached Kite access token
+    ├── instruments/                  # Daily archived NFO instrument CSVs
+    ├── chains/                       # Output — one CSV per expiry per date
+    └── registry.db                   # SQLite instrument registry
 ```
 
-**`TradingCalendar` interface:**
+---
+
+## 9. Dependency Stack
+
+| Library | Purpose | Status |
+|---|---|---|
+| `libcurl` | HTTPS REST client — TLS, gzip, keepalive | Integrated |
+| `simdjson` | SIMD JSON parsing — on-demand zero-copy API | Integrated |
+| `sqlite3` | Token registry | Integrated |
+| `spdlog` | Structured logging | Integrated |
+| `toml++` | Config parsing | Linked (config.toml not yet used) |
+| `OpenSSL` | SHA-256 for Kite checksum | Integrated |
+| `libarrow` + `libparquet` | Parquet I/O (Phase 3) | Not yet |
+
+---
+
+## 10. Next Tasks — Roadmap
+
+### Task 1: TrueData CSV Parser
+
+Parse historical option chain data from TrueData exports into a unified in-memory representation compatible with the backtesting engine.
+
+**Scope:**
+- Parse filename to extract `(underlying, expiry_date, strike, option_type)`
+- Parse file body: `YYYYMMDD,HH:MM,open,high,low,close,volume,oi` (no header, sparse bars, IST)
+- Convert IST `date+time` → UTC epoch milliseconds using `kISTOffset`
+- Represent missing bars as absent (not zero-filled) — preserve sparse semantics
+- Batch-load a full expiry's CE+PE files into a single sorted in-memory structure
+
+**Suggested interface:**
 ```cpp
-// trading_calendar.hpp
-class TradingCalendar {
-    // Loaded from data/calendar/nse_holidays_*.json at construction
-    std::unordered_set<std::chrono::year_month_day,
-                       YMDHash> holidays_;
-
-public:
-    explicit TradingCalendar(std::string_view calendar_dir);
-
-    bool is_trading_day(std::chrono::year_month_day d) const noexcept;
-
-    std::vector<std::chrono::year_month_day>
-    trading_days_between(std::chrono::year_month_day start,
-                         std::chrono::year_month_day end) const;
+struct CandleBar {
+    int64_t timestamp_ms;  // UTC epoch ms
+    float   open, high, low, close;
+    int32_t volume, oi;
 };
+
+struct OptionSeries {
+    std::string underlying;
+    std::chrono::year_month_day expiry;
+    float       strike;
+    std::string option_type;   // "CE" or "PE"
+    std::vector<CandleBar> bars;  // sorted by timestamp_ms
+};
+
+// Load all CE/PE files for a single expiry from a directory
+std::vector<OptionSeries> load_truedata_expiry(
+    std::filesystem::path data_dir,
+    std::string_view underlying,
+    std::chrono::year_month_day expiry);
 ```
 
-The holiday set uses `std::unordered_set` with a custom hash on `year_month_day::operator sys_days()` (converts to an integer day count). `is_trading_day()` is O(1).
-
-**Integration:**
-- `BackfillJob` generates its date list via `TradingCalendar::trading_days_between()` — holidays never reach the API.
-- `GapDetector` only counts missing bars on confirmed trading days.
-- `fetch_log` records holidays as `status = 'holiday'` so subsequent runs skip them cleanly.
-
-**Bootstrap:** The `alpha-ingest bootstrap-calendar --year YYYY` subcommand downloads and parses NSE's published holiday list for that year and writes the JSON file.
+**File:** `src/truedata/truedata_parser.{hpp,cpp}`
 
 ---
 
-## 9. Dry-Run Mode
+### Task 2: NIFTY Spot Price Capture
 
-`alpha-ingest backfill --dry-run` computes the full cost estimate from the checkpoint DB and config, prints it, and exits without making any API calls or file writes.
+The ATM strike for iron butterfly entry is determined by the NIFTY 50 index level at ~09:15 IST. This needs to be captured alongside the daily option chain fetch.
 
-**Output:**
-```
-══════════════════════════════════════════════════════
-  Project Alpha — Backfill Dry Run
-══════════════════════════════════════════════════════
-  Date range        :  2020-01-01  →  2026-05-04
-  Trading days      :  1,512
-  Total instruments :  46,284   (372 expiries × avg 124.4 strikes)
-  Already fetched   :  0        (from checkpoint)
-  Remaining calls   :  46,284
-  Effective rate    :  2.7 calls/s  (3/s with jitter)
-  ETC               :  17,142 s  ≈  4 h 45 min
-  Est. disk use     :  ~350 MB  (Parquet, Zstd-3)
-══════════════════════════════════════════════════════
-  Proceed? [y/N]:
-```
-
-On resume, `Already fetched` reflects the actual checkpoint count, so ETC is accurate for the remaining work.
+**Approach:**
+- Instrument token 256265 = NIFTY 50 index
+- Fetch 1-minute candles for the trading day alongside `fetch-daily`
+- Write to `data/chains/NIFTY_spot_<date>.csv` or embed in the chain CSV as a synthetic row
 
 ---
 
-## 10. Gap Detection Report
+### Task 3: C++ Backtesting Engine
 
-After every run, `alpha-ingest gap-report` scans all Parquet files and produces:
+Load option chain data (TrueData CSVs + Kite incremental CSVs) and simulate iron butterfly trades for historical analysis.
 
-**What counts as a gap:**
-375 bars expected per instrument per trading day (one per minute, 09:15 through 15:29 IST inclusive). A bar is missing if its timestamp is absent from the Parquet file on a confirmed trading day.
-
-**Legitimate non-gap reasons (not flagged as errors):**
-- Far OTM strikes with zero volume — Zerodha emits no candle for zero-trade minutes
-- Circuit breakers — instrument halted mid-session
-- Pre-listing — strike not yet available in the first hour of its first trading day
-
-The gap detector cannot distinguish these cases from true data loss. Rows with `volume = 0 AND oi = 0` are annotated as "exchange-silent" in the report; everything else is a true gap.
-
-**Report format (`data/gap_report_YYYYMMDD.txt`):**
+**Design:**
 ```
-Gap Detection Report — Generated: 2026-05-04 15:52:00 IST
-════════════════════════════════════════════════════════════════
-  Expiry           Instrument       Trading days  Gaps   % complete
-  ──────────────────────────────────────────────────────────────────
-  2021-03-25       NIFTY 14500 CE   22            0      100.0%
-  2021-03-25       NIFTY 14500 PE   22            3      99.6%
-  ...
-  ──────────────────────────────────────────────────────────────────
-  TOTAL            46,284 instr.    —             1,247  99.97%
+BacktestEngine
+  ├── DataLoader       — loads OptionSeries for a date range (TrueData + Kite)
+  ├── StrategyRunner   — iterates over 0DTE Tuesdays, calls strategy::on_bar()
+  ├── PositionManager  — tracks open legs, P&L per trade
+  └── ResultsWriter    — outputs trade log CSV for Python plotting
 ```
 
-Instruments with > 5% gap rate are printed to stderr with a WARNING prefix. The C++ mmap consumer should mask those instruments during the flagged date ranges.
+**Output per trade:**
+```
+date,expiry,atm_strike,entry_time_ms,exit_time_ms,
+sell_ce_strike,sell_pe_strike,buy_ce_strike,buy_pe_strike,
+entry_pnl,exit_pnl,net_pnl,max_loss,status
+```
+
+**File:** `src/backtest/`
 
 ---
 
-## 11. Credentials & Configuration
+### Task 4: Iron Butterfly Strategy (0DTE)
 
-**`.env` (never committed — in `.gitignore`):**
+**Setup (enter at 09:15–09:30 IST on expiry Tuesday):**
+1. Determine ATM strike from NIFTY spot at entry time (round to nearest 50)
+2. Sell ATM CE + ATM PE (short straddle — the body)
+3. Buy OTM CE + OTM PE (protection — the wings, typically ±200–300 points from ATM)
+
+**Exit rules:**
+- Primary: EOD (15:25 IST, before market close)
+- Stop-loss: net position loss exceeds X% of max premium collected (parameter)
+
+**Parameters to tune via backtest:**
+- Wing width (e.g., ±100, ±200, ±300 points)
+- Entry time window (09:15 vs 09:30)
+- Stop-loss threshold (25%, 50%, 100% of premium)
+- Days to backtest: all Tuesdays where NIFTY weekly expiry exists (2022–present)
+
+**File:** `src/backtest/strategy/iron_butterfly.{hpp,cpp}`
+
+---
+
+### Task 5: Parquet Storage (Phase 3)
+
+Replace per-expiry-per-date CSV output with Parquet files for the final archive:
+- ~5-10x compression vs CSV
+- Column-store layout for fast analytical reads (time-range scans, strike slices)
+- Compatible with Python (`pandas`, `polars`, `pyarrow`) for charting
+
+**Schema:** unchanged from implementation status table above. One Parquet file per expiry, sorted by `(strike ASC, option_type ASC, timestamp_ms ASC)`.
+
+---
+
+### Task 6: Gap Detection
+
+After each `fetch-daily` run or TrueData import, scan for missing bars:
+- Expected: 375 bars per instrument per trading day (09:15–15:29 IST inclusive)
+- Legitimate zero-bar minutes: far OTM with no trades (sparse is OK)
+- True gap: entire trading day missing for a known-active instrument
+
+Report format: instrument × date matrix with gap counts and % completeness.
+
+---
+
+## 11. Open Questions
+
+| # | Question | Status |
+|---|---|---|
+| 1 | Does `historical_data` accept tokens for expired contracts? | Confirmed yes (community + tested) |
+| 2 | Max window for `interval=minute` — 60 days? | Confirmed in practice |
+| 3 | TrueData lot size convention — contracts or lots? | To verify: compare volume vs exchange data |
+| 4 | NIFTY weekly expiry day — consistently Tuesday going forward? | Confirmed Tuesday as of late 2024 |
+| 5 | NIFTY lot size history — when did it change from 50→75? | To verify for correct P&L calculation |
+
+---
+
+## 12. Credentials & Configuration
+
+**`.env` (never committed):**
 ```
 KITE_API_KEY=xxxxxxxxxxxx
 KITE_API_SECRET=yyyyyyyyyyyyyyyy
-KITE_ACCESS_TOKEN=zzzzzzzzzzzzzzzz
 ```
+Session token stored separately in `data/.session.json` and refreshed via `auth` command.
 
-Parsed by `EnvLoader` — a ~30-line C++ function that reads `KEY=VALUE` lines, strips comments (`#`), and populates a `std::unordered_map<std::string, std::string>`. No third-party dotenv library needed.
-
-**`config.toml` (committed — no secrets):**
-```toml
-[fetch]
-rate_limit_per_second = 3
-jitter_ms_min         = 50
-jitter_ms_max         = 150
-max_retries           = 5
-backoff_base_seconds  = 2
-
-[paths]
-data_root      = "./data"
-registry_db    = "./data/registry.sqlite"
-calendar_dir   = "./data/calendar"
-
-[assets]
-nifty50_token  = 256265
-options_name   = "NIFTY"
-
-[backfill]
-start_date = "2020-01-01"
-end_date   = "today"
-
-[daily_sync]
-trigger_time_ist      = "15:40"
-lookforward_expiries  = 3
-```
-
-Parsed with `toml++` (header-only, C++17, no exceptions mode available). Config struct is populated at startup and passed const-ref to all subsystems — no global state.
-
-**System cron (daily sync):**
+**System cron (daily sync, post-market):**
 ```cron
 # IST 15:40 = UTC 10:10
-10 10 * * 1-5  /usr/local/bin/alpha-ingest daily-sync >> /var/log/alpha-ingest.log 2>&1
+10 10 * * 2-6  cd ~/Personal/project-alpha && \
+               caffeinate -i ./build/alpha-ingest sync-instruments && \
+               caffeinate -i ./build/alpha-ingest fetch-daily $(date +%Y-%m-%d) \
+               >> ~/Personal/project-alpha/data/ingest.log 2>&1
 ```
 
-No internal scheduler, no daemon process. The binary does one job and exits cleanly.
-
----
-
-## 12. What This TDD Does Not Cover Yet
-
-Out of scope until this design is approved:
-
-- C++ binary `PriceRecord` format for the mmap consumer (downstream schema)
-- The analytics / signal generation layer
-- Live WebSocket feed handler (separate binary, separate TDD)
-- Production deployment (cloud, VPS, colocation)
-
----
-
-## 13. Open Questions (Must Verify Before Coding)
-
-| # | Assumption | How to verify |
-|---|---|---|
-| 1 | `historical_data` accepts tokens for expired contracts | Call with a known 2023 expired token; observe response |
-| 2 | Max window for `interval=minute` is 60 calendar days | Request a 61-day window; observe whether Kite truncates or errors |
-| 3 | `GET /instruments/NFO` requires no auth header | `curl https://api.kite.trade/instruments/NFO` without `Authorization` |
-| 4 | NSE bhavcopy tradingsymbol matches Zerodha exactly | Cross-check 5 known contracts manually |
-| 5 | Rate limit is 3/s globally, not per-session | KiteConnect docs + community confirmation |
-
----
-
-## 14. Review Checklist
-
-Before a single `.cpp` file is created:
-
-- [ ] Questions 1–5 above verified empirically
-- [ ] Expiry-centric Parquet layout confirmed compatible with C++ mmap reader design
-- [ ] Auth flow option chosen (A = manual paste, B = local server)
-- [ ] vcpkg baseline pinned and dependency versions locked
-- [ ] `config.toml` reviewed — start/end dates and rate limit confirmed
+Note: runs Mon–Fri UTC (= Tue–Sat IST; Indian market trades Mon–Fri IST).
