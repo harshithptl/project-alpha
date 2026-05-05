@@ -241,26 +241,45 @@ project-alpha/
 ├── TDD.md
 │
 ├── src/
-│   ├── main.cpp                      # CLI: auth, sync-instruments, fetch-daily, fetch-chain, test-fetch
-│   ├── auth/kite/
-│   │   ├── kite_auth_flow.{hpp,cpp}  # OAuth flow — browser login + SHA-256 checksum
-│   │   └── kite_session_provider.{hpp,cpp}  # Session cache (.session.json)
-│   ├── fetcher/
-│   │   └── kite_fetcher.{hpp,cpp}    # historical_data request + simdjson response parser
-│   ├── http/
+│   ├── main.cpp                      # CLI: auth, sync-instruments, fetch-daily, fetch-chain, load-truedata
+│   │
+│   ├── core/                         # Shared types — no external dependencies
+│   │   ├── error.hpp                 # Error struct + Code enum
+│   │   └── candle_record.hpp         # CandleRecord (32 bytes, 1-min OHLCV+OI)
+│   │
+│   ├── http/                         # Shared HTTP infrastructure
 │   │   └── curl_http_client.{hpp,cpp} # RAII CURL* wrapper, std::expected errors
-│   ├── registry/
-│   │   ├── instruments_fetcher.{hpp,cpp}  # Download + archive NFO CSV
-│   │   └── token_registry.{hpp,cpp}       # SQLite-backed token lookup
-│   └── utils/
-│       ├── env_loader.hpp            # .env KEY=VALUE parser
-│       ├── sha256.{hpp,cpp}          # OpenSSL EVP_Digest wrapper
-│       └── timezone.hpp              # IST ↔ UTC using fixed kISTOffset
+│   │
+│   ├── utils/                        # Shared utilities
+│   │   ├── env_loader.hpp            # .env KEY=VALUE parser
+│   │   ├── sha256.{hpp,cpp}          # OpenSSL EVP_Digest wrapper
+│   │   └── timezone.hpp              # IST ↔ UTC using fixed kISTOffset
+│   │
+│   ├── zerodha/                      # All Kite Connect / Zerodha code
+│   │   ├── auth/
+│   │   │   ├── session.hpp           # Session struct (token, expiry, user info)
+│   │   │   ├── i_session_provider.hpp # Abstract session interface
+│   │   │   └── kite/
+│   │   │       ├── kite_credentials.hpp         # API key + secret
+│   │   │       ├── kite_auth_flow.{hpp,cpp}     # OAuth URL, stdin prompt, SHA-256 checksum
+│   │   │       └── kite_session_provider.{hpp,cpp} # Session cache (.session.json)
+│   │   ├── fetcher/
+│   │   │   └── kite_fetcher.{hpp,cpp}  # historical_data request + simdjson parser
+│   │   └── registry/
+│   │       ├── instrument_record.hpp          # InstrumentRecord struct
+│   │       ├── instruments_fetcher.{hpp,cpp}  # Download + archive NFO CSV
+│   │       └── token_registry.{hpp,cpp}       # SQLite-backed token lookup
+│   │
+│   └── truedata/                     # TrueData historical CSV parser
+│       ├── instrument_meta.hpp       # InstrumentMeta struct, OptionType enum
+│       ├── truedata_parser.hpp       # parse_filename, parse_file, load_day, DayStore
+│       └── truedata_parser.cpp       # mmap + from_chars parser, parallel load via std::async
 │
 └── data/                             # gitignored
     ├── .session.json                 # Cached Kite access token
     ├── instruments/                  # Daily archived NFO instrument CSVs
     ├── chains/                       # Output — one CSV per expiry per date
+    ├── trueData/                     # TrueData exports: NSE_OPT_1MIN_YYYYMMDD/
     └── registry.db                   # SQLite instrument registry
 ```
 

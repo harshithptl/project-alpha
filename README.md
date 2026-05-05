@@ -114,14 +114,18 @@ NIFTY26MAY24000CE,12345678,24000,CE,1746340500000,185.0,190.5,183.0,188.5,1200,4
 
 ```
 src/
-  auth/         Kite Connect OAuth flow and session management
-  fetcher/      1-minute candle fetcher (KiteFetcher)
+  core/         Shared types — error.hpp, candle_record.hpp
   http/         libcurl RAII wrapper
-  registry/     SQLite-backed instrument token registry
   utils/        env loader, SHA-256, IST timezone helpers
+  zerodha/      All Kite Connect code
+    auth/       OAuth flow, session cache, credentials
+    fetcher/    1-minute candle fetcher (KiteFetcher)
+    registry/   SQLite-backed instrument token registry
+  truedata/     TrueData CSV parser — mmap + from_chars, parallel load
 data/
   .session.json Cached Kite access token (gitignored)
   instruments/  Daily archived NFO instruments CSVs
   chains/       Output — one CSV per expiry per date
+  trueData/     TrueData exports: NSE_OPT_1MIN_YYYYMMDD/
   registry.db   SQLite instrument registry
 ```
