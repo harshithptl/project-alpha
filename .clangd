@@ -1,0 +1,10 @@
+CompileFlags:
+  Add:
+    - -std=c++26
+    - -I./src
+    - -I/Users/harshithptl/Personal/project-alpha/vcpkg_installed/arm64-osx/include
+    - -mmacosx-version-min=13.0
+    - -D_LIBCPP_DISABLE_AVAILABILITY
+  Remove:
+    - -march=native
+    - -fsanitize=*

@@ -1,0 +1,419 @@
+#include "auth/kite/kite_credentials.hpp"
+#include "auth/kite/kite_session_provider.hpp"
+#include "fetcher/kite_fetcher.hpp"
+#include "http/curl_http_client.hpp"
+#include "registry/instruments_fetcher.hpp"
+#include "registry/token_registry.hpp"
+#include "utils/env_loader.hpp"
+#include "utils/timezone.hpp"
+#include <spdlog/spdlog.h>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <string_view>
+#include <thread>
+
+// ── Factory helpers ───────────────────────────────────────────────────────────
+
+static std::shared_ptr<alpha::http::IHttpClient> make_http() {
+    return std::make_shared<alpha::http::CurlHttpClient>();
+}
+
+static std::shared_ptr<alpha::auth::ISessionProvider>
+make_session(const alpha::utils::EnvLoader& env,
+             std::shared_ptr<alpha::http::IHttpClient> http) {
+    return std::make_shared<alpha::auth::kite::KiteSessionProvider>(
+        alpha::auth::kite::KiteCredentials{
+            .api_key    = env.require("KITE_API_KEY"),
+            .api_secret = env.require("KITE_API_SECRET"),
+        },
+        http,
+        "data/.session.json");
+}
+
+// Parse "YYYY-MM-DD" into a year_month_day.
+static std::chrono::year_month_day parse_date(std::string_view s) {
+    using namespace std::chrono;
+    auto n = [&](int start, int len) noexcept {
+        int v = 0;
+        for (int i = start; i < start + len; ++i) v = v * 10 + (s[i] - '0');
+        return v;
+    };
+    return year{n(0,4)} / month{static_cast<unsigned>(n(5,2))} / day{static_cast<unsigned>(n(8,2))};
+}
+
+// Fetch with up to `max_retries` retries on transient errors (timeout, 5xx, 429).
+// Doubles the back-off delay on each retry: 1s → 2s → 4s.
+static std::expected<std::vector<alpha::fetcher::CandleRecord>, alpha::Error>
+fetch_with_retry(alpha::fetcher::KiteFetcher& fetcher,
+                 const alpha::fetcher::KiteFetcher::Request& req,
+                 int max_retries = 3)
+{
+    using namespace std::chrono;
+    auto delay = seconds{1};
+    for (int attempt = 0; ; ++attempt) {
+        auto result = fetcher.fetch_minute_candles(req);
+        if (result || !result.error().is_retryable() || attempt >= max_retries)
+            return result;
+        spdlog::warn("    retryable error (attempt {}/{}): {} — retrying in {}s…",
+                     attempt + 1, max_retries, result.error().message, delay.count());
+        std::this_thread::sleep_for(delay);
+        delay *= 2;
+    }
+}
+
+// ── Subcommands ───────────────────────────────────────────────────────────────
+
+static int cmd_auth(const alpha::utils::EnvLoader& env) {
+    auto http    = make_http();
+    auto session = make_session(env, http);
+
+    if (auto r = session->invalidate(); !r)
+        spdlog::warn("Could not clear cached session: {}", r.error().message);
+
+    auto result = session->get_session();
+    if (!result) {
+        spdlog::error("Authentication failed: {}", result.error().message);
+        return 1;
+    }
+    return 0;
+}
+
+// Downloads today's NFO instruments CSV from Kite, archives it, and upserts
+// every row into the local SQLite registry.  Run this once per trading day
+// before any fetch commands so the registry has current tokens.
+static int cmd_sync_instruments(const alpha::utils::EnvLoader& env) {
+    using namespace std::chrono;
+
+    auto http    = make_http();
+    auto session = make_session(env, http);
+    alpha::registry::InstrumentsFetcher instr_fetcher{http, session};
+    alpha::registry::TokenRegistry registry{"data/registry.db"};
+
+    spdlog::info("Downloading NFO instruments from Kite...");
+    auto result = instr_fetcher.fetch_and_archive("NFO", "data/instruments");
+    if (!result) {
+        spdlog::error("Fetch failed: {}", result.error().message);
+        return 1;
+    }
+
+    const auto today = std::format("{:%Y-%m-%d}", floor<days>(system_clock::now()));
+    auto count = registry.upsert(result->records, today);
+    if (!count) {
+        spdlog::error("Upsert failed: {}", count.error().message);
+        return 1;
+    }
+
+    spdlog::info("Synced {} / {} instruments  (registry total: {})",
+                 *count, result->records.size(), registry.count());
+
+    auto expiries = registry.get_expiry_dates("NIFTY");
+    if (expiries && !expiries->empty())
+        spdlog::info("NIFTY expiries in registry: {} (earliest: {}  latest: {})",
+                     expiries->size(), expiries->front(), expiries->back());
+    return 0;
+}
+
+// Fetches 1-min OHLCV+OI candles for every NIFTY CE/PE option in the registry
+// for a given expiry date, over the requested date window.  Writes one CSV to
+// data/chains/<expiry>_<from>_<to>.csv.
+//
+// Usage: fetch-chain <expiry> <from> <to>
+//   e.g. fetch-chain 2024-01-25 2024-01-15 2024-01-25
+//
+// Rate-limited to ~2.8 req/s (350 ms sleep between calls).
+static int cmd_fetch_chain(const alpha::utils::EnvLoader& env,
+                            std::string_view expiry,
+                            std::string_view from_date,
+                            std::string_view to_date) {
+    using namespace std::chrono;
+    namespace fs = std::filesystem;
+
+    alpha::registry::TokenRegistry registry{"data/registry.db"};
+
+    auto instruments = registry.get_strikes(expiry, "NIFTY");
+    if (!instruments) {
+        spdlog::error("Registry error: {}", instruments.error().message);
+        return 1;
+    }
+    if (instruments->empty()) {
+        spdlog::error("No NIFTY options found for expiry {}.  "
+                      "Run sync-instruments first.", expiry);
+        return 1;
+    }
+    spdlog::info("Found {} NIFTY options for expiry {}", instruments->size(), expiry);
+
+    auto http    = make_http();
+    auto session = make_session(env, http);
+    alpha::fetcher::KiteFetcher fetcher{http, session};
+
+    const auto from_b  = alpha::tz::session_bounds(parse_date(from_date));
+    const auto to_b    = alpha::tz::session_bounds(parse_date(to_date));
+    const auto from_tp = system_clock::time_point{milliseconds{from_b.open_utc_ms}};
+    const auto to_tp   = system_clock::time_point{milliseconds{to_b.close_utc_ms}};
+
+    fs::create_directories("data/chains");
+    const auto out_path = std::format("data/chains/{}_{}_to_{}.csv", expiry, from_date, to_date);
+    std::ofstream f{out_path};
+    f << "tradingsymbol,instrument_token,strike,type,timestamp_ms,open,high,low,close,volume,oi\n";
+
+    int64_t total_candles = 0;
+    int ok = 0, failed = 0;
+    const int total = static_cast<int>(instruments->size());
+
+    for (const auto& instr : *instruments) {
+        auto result = fetcher.fetch_minute_candles({
+            .instrument_token = instr.instrument_token,
+            .from_utc = from_tp,
+            .to_utc   = to_tp,
+            .oi       = true
+        });
+
+        if (!result) {
+            spdlog::warn("[{}/{}] FAILED {}  {}", ok + ++failed, total,
+                          instr.tradingsymbol, result.error().message);
+        } else {
+            for (const auto& c : *result)
+                f << std::format("{},{},{:.0f},{},{},{},{},{},{},{},{}\n",
+                      instr.tradingsymbol, instr.instrument_token,
+                      instr.strike,        instr.instrument_type,
+                      c.timestamp_ms,
+                      c.open, c.high, c.low, c.close, c.volume, c.oi);
+            total_candles += static_cast<int64_t>(result->size());
+            spdlog::info("[{}/{}] {}  {} candles", ++ok + failed, total,
+                          instr.tradingsymbol, result->size());
+        }
+
+        std::this_thread::sleep_for(milliseconds{350}); // ≈2.8 req/s
+    }
+
+    spdlog::info("Done: {} ok  {} failed  {} total candles → {}",
+                 ok, failed, total_candles, out_path);
+    return failed > 0 ? 1 : 0;
+}
+
+// Smoke-test: fetch a week of NIFTY 50 index candles and write to CSV.
+static int cmd_test_fetch(const alpha::utils::EnvLoader& env) {
+    using namespace std::chrono;
+    namespace fs = std::filesystem;
+
+    constexpr int  kToken    = 256265;
+    constexpr auto kFromDay  = year{2024}/January/2;
+    constexpr auto kToDay    = year{2024}/January/5;
+
+    auto http    = make_http();
+    auto session = make_session(env, http);
+    alpha::fetcher::KiteFetcher fetcher{http, session};
+
+    auto from_bounds = alpha::tz::session_bounds(kFromDay);
+    auto to_bounds   = alpha::tz::session_bounds(kToDay);
+
+    spdlog::info("Fetching NIFTY 50 index (token {}) 2024-01-02 → 2024-01-05...", kToken);
+
+    auto result = fetcher.fetch_minute_candles({
+        .instrument_token = kToken,
+        .from_utc = system_clock::time_point{milliseconds{from_bounds.open_utc_ms}},
+        .to_utc   = system_clock::time_point{milliseconds{to_bounds.close_utc_ms}},
+        .oi       = false
+    });
+
+    if (!result) {
+        spdlog::error("Fetch failed: {}", result.error().message);
+        return 1;
+    }
+    spdlog::info("Got {} candles", result->size());
+
+    fs::create_directories("data/test");
+    const std::string out = "data/test/nifty50_2024-01-02_to_2024-01-05.csv";
+    std::ofstream f{out};
+    f << "timestamp_ms,open,high,low,close,volume\n";
+    for (const auto& c : *result)
+        f << std::format("{},{},{},{},{},{}\n",
+                         c.timestamp_ms, c.open, c.high, c.low, c.close, c.volume);
+
+    spdlog::info("Written → {}", out);
+    if (!result->empty()) {
+        const auto& first = result->front();
+        const auto& last  = result->back();
+        spdlog::info("  First: ts={}  O={} H={} L={} C={} V={}",
+            first.timestamp_ms, first.open, first.high, first.low, first.close, first.volume);
+        spdlog::info("  Last:  ts={}  O={} H={} L={} C={} V={}",
+            last.timestamp_ms,  last.open,  last.high,  last.low,  last.close,  last.volume);
+    }
+    return 0;
+}
+
+// Fetches all currently-active NIFTY expiries for a single trading date.
+// This is the daily incremental command — run it once per day after market close.
+//
+// Usage: fetch-daily [YYYY-MM-DD]   (omit date to use today in IST)
+//
+// Writes one CSV per expiry to data/chains/<expiry>_<date>.csv.
+// Skips expiries that already have a file for that date (idempotent).
+static int cmd_fetch_daily(const alpha::utils::EnvLoader& env, std::string_view date_arg) {
+    using namespace std::chrono;
+    namespace fs = std::filesystem;
+
+    // Resolve the target date: argument or today in IST (UTC+5:30).
+    std::string date_str;
+    if (!date_arg.empty()) {
+        date_str = std::string(date_arg);
+    } else {
+        auto ist_now = floor<days>(system_clock::now() + alpha::tz::kISTOffset);
+        date_str = std::format("{:%Y-%m-%d}", ist_now);
+    }
+
+    spdlog::info("Daily fetch for {}", date_str);
+
+    alpha::registry::TokenRegistry registry{"data/registry.db"};
+
+    // Active expiries = those that haven't expired before this date.
+    auto all_expiries = registry.get_expiry_dates("NIFTY");
+    if (!all_expiries || all_expiries->empty()) {
+        spdlog::error("No expiries in registry — run sync-instruments first.");
+        return 1;
+    }
+
+    std::vector<std::string> active;
+    for (const auto& exp : *all_expiries)
+        if (exp >= date_str) active.push_back(exp);
+
+    if (active.empty()) {
+        spdlog::error("No active NIFTY expiries found for {}.", date_str);
+        return 1;
+    }
+    spdlog::info("{} active expiries: {} → {}", active.size(), active.front(), active.back());
+
+    auto http    = make_http();
+    auto session = make_session(env, http);
+    alpha::fetcher::KiteFetcher fetcher{http, session};
+
+    const auto bounds  = alpha::tz::session_bounds(parse_date(date_str));
+    const auto from_tp = system_clock::time_point{milliseconds{bounds.open_utc_ms}};
+    const auto to_tp   = system_clock::time_point{milliseconds{bounds.close_utc_ms}};
+
+    fs::create_directories("data/chains");
+
+    int grand_ok = 0, grand_failed = 0;
+    int64_t grand_candles = 0;
+
+    for (const auto& expiry : active) {
+        const auto out_path = std::format("data/chains/{}_{}.csv", expiry, date_str);
+        const auto tmp_path = out_path + ".tmp";
+
+        // Idempotent: skip only if the final file exists (no .tmp = fully written).
+        // A leftover .tmp means a previous run was interrupted — delete it and retry.
+        if (fs::exists(out_path)) {
+            spdlog::info("  {} already complete, skipping.", out_path);
+            continue;
+        }
+        if (fs::exists(tmp_path)) {
+            spdlog::info("  Removing incomplete {}, will re-fetch.", tmp_path);
+            fs::remove(tmp_path);
+        }
+
+        auto instruments = registry.get_strikes(expiry, "NIFTY");
+        if (!instruments || instruments->empty()) {
+            spdlog::warn("  No strikes for expiry {} — skipping.", expiry);
+            continue;
+        }
+
+        spdlog::info("  Expiry {}  ({} strikes)…", expiry, instruments->size());
+
+        // Write to .tmp; rename to .csv only on full success (zero failures).
+        std::ofstream f{tmp_path};
+        f << "tradingsymbol,instrument_token,strike,type,"
+             "timestamp_ms,open,high,low,close,volume,oi\n";
+
+        int ok = 0, failed = 0;
+        int64_t candles = 0;
+        const int total = static_cast<int>(instruments->size());
+
+        for (const auto& instr : *instruments) {
+            auto result = fetch_with_retry(fetcher, {
+                .instrument_token = instr.instrument_token,
+                .from_utc = from_tp,
+                .to_utc   = to_tp,
+                .oi       = true
+            });
+
+            if (!result) {
+                spdlog::warn("    [{}/{}] FAILED {}  {}", ok + ++failed, total,
+                              instr.tradingsymbol, result.error().message);
+            } else {
+                for (const auto& c : *result)
+                    f << std::format("{},{},{:.0f},{},{},{},{},{},{},{},{}\n",
+                          instr.tradingsymbol, instr.instrument_token,
+                          instr.strike,        instr.instrument_type,
+                          c.timestamp_ms,
+                          c.open, c.high, c.low, c.close, c.volume, c.oi);
+                candles += static_cast<int64_t>(result->size());
+                ++ok;
+            }
+            std::this_thread::sleep_for(milliseconds{350}); // ≈2.8 req/s
+        }
+
+        f.close();
+
+        if (failed == 0) {
+            fs::rename(tmp_path, out_path);
+            spdlog::info("  {} → {} candles  ✓  {}", expiry, candles, out_path);
+        } else {
+            // Leave .tmp in place so the user can inspect it; it will be deleted on next retry.
+            spdlog::warn("  {} → {} ok  {} FAILED  {} candles  (incomplete — will retry next run)",
+                          expiry, ok, failed, candles);
+        }
+
+        grand_ok      += ok;
+        grand_failed  += failed;
+        grand_candles += candles;
+    }
+
+    spdlog::info("Done: {} ok  {} failed  {} total candles", grand_ok, grand_failed, grand_candles);
+    return grand_failed > 0 ? 1 : 0;
+}
+
+// ── Entry point ───────────────────────────────────────────────────────────────
+
+static void print_usage(std::string_view prog) {
+    std::cerr
+        << "Usage: " << prog << " <subcommand> [args]\n\n"
+           "Subcommands:\n"
+           "  auth                            Authenticate with Kite (interactive)\n"
+           "  sync-instruments                Download today's NFO instruments → registry\n"
+           "  fetch-daily [YYYY-MM-DD]        Fetch all active NIFTY expiries for a date\n"
+           "                                    (omit date → uses today in IST)\n"
+           "  fetch-chain <exp> <from> <to>   Fetch one expiry over a custom date range\n"
+           "  test-fetch                      Smoke test: fetch NIFTY 50 index (no registry)\n\n";
+}
+
+int main(int argc, char** argv) {
+    spdlog::set_level(spdlog::level::info);
+    spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%-5l%$] %v");
+
+    if (argc < 2) { print_usage(argv[0]); return 1; }
+
+    alpha::utils::EnvLoader env{".env"};
+    const std::string_view  subcmd{argv[1]};
+
+    if (subcmd == "auth")              return cmd_auth(env);
+    if (subcmd == "sync-instruments")  return cmd_sync_instruments(env);
+    if (subcmd == "test-fetch")        return cmd_test_fetch(env);
+    if (subcmd == "fetch-daily")
+        return cmd_fetch_daily(env, argc >= 3 ? argv[2] : "");
+
+    if (subcmd == "fetch-chain") {
+        if (argc < 5) {
+            std::cerr << "Usage: fetch-chain <expiry> <from> <to>\n"
+                         "  e.g. fetch-chain 2024-01-25 2024-01-15 2024-01-25\n";
+            return 1;
+        }
+        return cmd_fetch_chain(env, argv[2], argv[3], argv[4]);
+    }
+
+    std::cerr << "Unknown subcommand: " << subcmd << "\n\n";
+    print_usage(argv[0]);
+    return 1;
+}

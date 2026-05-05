@@ -67,3 +67,13 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# Secrets — never commit
+.env
+data/.session.json
+
+# Runtime data (fetched archive, registry, logs)
+data/
+
+# macOS
+.DS_Store
