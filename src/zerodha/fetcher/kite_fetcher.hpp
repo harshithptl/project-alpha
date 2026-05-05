@@ -1,8 +1,8 @@
 #pragma once
-#include "candle_record.hpp"
+#include "../../core/candle_record.hpp"
 #include "../auth/i_session_provider.hpp"
-#include "../http/i_http_client.hpp"
-#include "../core/error.hpp"
+#include "../../http/i_http_client.hpp"
+#include "../../core/error.hpp"
 #include <chrono>
 #include <cstdint>
 #include <expected>

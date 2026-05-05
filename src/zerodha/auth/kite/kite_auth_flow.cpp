@@ -1,5 +1,5 @@
 #include "kite_auth_flow.hpp"
-#include "../../utils/sha256.hpp"
+#include "../../../utils/sha256.hpp"
 #include <format>
 #include <iostream>
 

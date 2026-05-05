@@ -1,6 +1,6 @@
 #pragma once
 #include "session.hpp"
-#include "../core/error.hpp"
+#include "../../core/error.hpp"
 #include <expected>
 
 namespace alpha::auth {

@@ -1,8 +1,8 @@
 #pragma once
 #include "instrument_record.hpp"
 #include "../auth/i_session_provider.hpp"
-#include "../http/i_http_client.hpp"
-#include "../core/error.hpp"
+#include "../../http/i_http_client.hpp"
+#include "../../core/error.hpp"
 #include <expected>
 #include <filesystem>
 #include <memory>

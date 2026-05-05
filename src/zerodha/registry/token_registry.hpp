@@ -1,6 +1,6 @@
 #pragma once
 #include "instrument_record.hpp"
-#include "../core/error.hpp"
+#include "../../core/error.hpp"
 #include <expected>
 #include <filesystem>
 #include <memory>

@@ -1,6 +1,6 @@
 #pragma once
 #include "kite_credentials.hpp"
-#include "../../core/error.hpp"
+#include "../../../core/error.hpp"
 #include <expected>
 #include <string>
 #include <string_view>

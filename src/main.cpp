@@ -1,9 +1,10 @@
-#include "auth/kite/kite_credentials.hpp"
-#include "auth/kite/kite_session_provider.hpp"
-#include "fetcher/kite_fetcher.hpp"
+#include "zerodha/auth/kite/kite_credentials.hpp"
+#include "zerodha/auth/kite/kite_session_provider.hpp"
+#include "zerodha/fetcher/kite_fetcher.hpp"
 #include "http/curl_http_client.hpp"
-#include "registry/instruments_fetcher.hpp"
-#include "registry/token_registry.hpp"
+#include "zerodha/registry/instruments_fetcher.hpp"
+#include "zerodha/registry/token_registry.hpp"
+#include "truedata/truedata_parser.hpp"
 #include "utils/env_loader.hpp"
 #include "utils/timezone.hpp"
 #include <spdlog/spdlog.h>
@@ -375,6 +376,66 @@ static int cmd_fetch_daily(const alpha::utils::EnvLoader& env, std::string_view 
     return grand_failed > 0 ? 1 : 0;
 }
 
+// Load and parse a TrueData NSE_OPT_1MIN_YYYYMMDD directory.
+// Prints instrument count, total bar count, arena size, and a sample of series.
+//
+// Usage: load-truedata <day_dir> [underlying]
+//   e.g. load-truedata data/trueData/NSE_OPT_1MIN_20221006 NIFTY
+static int cmd_load_truedata(std::string_view day_dir_arg,
+                              std::string_view underlying_arg) {
+    using namespace std::chrono;
+    namespace fs = std::filesystem;
+
+    const std::string underlying = underlying_arg.empty() ? "NIFTY"
+                                                          : std::string(underlying_arg);
+
+    spdlog::info("Loading TrueData  dir={}  underlying={}", day_dir_arg, underlying);
+
+    const auto t0 = steady_clock::now();
+    auto result   = alpha::truedata::load_day(fs::path(day_dir_arg), underlying);
+    const auto elapsed_ms = duration_cast<milliseconds>(steady_clock::now() - t0).count();
+
+    if (!result) {
+        spdlog::error("Load failed: {}", result.error().message);
+        return 1;
+    }
+
+    const auto& store = *result;
+    const int64_t total_bars = static_cast<int64_t>(store.arena.size());
+    const int64_t arena_bytes = total_bars * static_cast<int64_t>(sizeof(alpha::fetcher::CandleRecord));
+
+    spdlog::info("Loaded in {}ms", elapsed_ms);
+    spdlog::info("  trading date : {}", std::format("{:%Y-%m-%d}", store.trading_date));
+    spdlog::info("  instruments  : {}", store.series.size());
+    spdlog::info("  total bars   : {}", total_bars);
+    spdlog::info("  arena        : {:.1f} KB  ({} bytes/record, 1 allocation)",
+                 arena_bytes / 1024.0, sizeof(alpha::fetcher::CandleRecord));
+
+    // Print first 5 series as a sanity check
+    const size_t preview = std::min(store.series.size(), size_t{5});
+    for (size_t i = 0; i < preview; ++i) {
+        const auto& s    = store.series[i];
+        const char* type = s.meta.option_type == alpha::truedata::OptionType::CE ? "CE" : "PE";
+
+        // Convert first bar's UTC ms to IST for display
+        std::string first_ist = "—";
+        if (!s.bars.empty()) {
+            auto tp = floor<minutes>(
+                system_clock::time_point{milliseconds{s.bars.front().timestamp_ms}}
+                + alpha::tz::kISTOffset);
+            first_ist = std::format("{:%H:%M} IST", tp);
+        }
+        spdlog::info("  [{:.0f} {} exp:{}]  {} bars  first={}",
+                     s.meta.strike, type,
+                     std::format("{:%Y-%m-%d}", s.meta.expiry),
+                     s.bars.size(), first_ist);
+    }
+    if (store.series.size() > preview)
+        spdlog::info("  ... and {} more", store.series.size() - preview);
+
+    return 0;
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 static void print_usage(std::string_view prog) {
@@ -386,7 +447,8 @@ static void print_usage(std::string_view prog) {
            "  fetch-daily [YYYY-MM-DD]        Fetch all active NIFTY expiries for a date\n"
            "                                    (omit date → uses today in IST)\n"
            "  fetch-chain <exp> <from> <to>   Fetch one expiry over a custom date range\n"
-           "  test-fetch                      Smoke test: fetch NIFTY 50 index (no registry)\n\n";
+           "  test-fetch                      Smoke test: fetch NIFTY 50 index (no registry)\n"
+           "  load-truedata <dir> [under]     Parse a TrueData day directory (default: NIFTY)\n\n";
 }
 
 int main(int argc, char** argv) {
@@ -411,6 +473,15 @@ int main(int argc, char** argv) {
             return 1;
         }
         return cmd_fetch_chain(env, argv[2], argv[3], argv[4]);
+    }
+
+    if (subcmd == "load-truedata") {
+        if (argc < 3) {
+            std::cerr << "Usage: load-truedata <day_dir> [underlying]\n"
+                         "  e.g. load-truedata data/trueData/NSE_OPT_1MIN_20221006 NIFTY\n";
+            return 1;
+        }
+        return cmd_load_truedata(argv[2], argc >= 4 ? argv[3] : "");
     }
 
     std::cerr << "Unknown subcommand: " << subcmd << "\n\n";
