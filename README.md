@@ -9,6 +9,53 @@ Fetches 1-minute OHLCV + OI candles for all active NIFTY CE/PE strikes from the 
 - **Historical data**: sourced externally (True Data) and ingested separately
 - **Daily incremental**: this engine runs once per day after Indian market close to fetch all active option chain strikes
 
+```mermaid
+graph TB
+    subgraph CLI["alpha-ingest (CLI)"]
+        direction LR
+        A1[auth]
+        A2[sync-instruments]
+        A3[fetch-daily / fetch-chain]
+    end
+
+    subgraph Core["Core Layers"]
+        direction TB
+        HTTP["CurlHttpClient\n(libcurl · gzip · TLS)"]
+        AUTH["KiteSessionProvider\n+ KiteAuthFlow"]
+        REG["InstrumentsFetcher\n+ TokenRegistry"]
+        FETCH["KiteFetcher\n(1-min OHLCV+OI)"]
+    end
+
+    subgraph External["External"]
+        KAPI["Zerodha Kite Connect API"]
+    end
+
+    subgraph Storage["Local Storage"]
+        ENV[".env\ncredentials"]
+        SESSION["data/.session.json\naccess token"]
+        DB[("data/registry.db\nSQLite WAL")]
+        CSV["data/chains/\n&lt;expiry&gt;_&lt;date&gt;.csv"]
+        ARCH["data/instruments/\nNFO CSVs archive"]
+    end
+
+    A1 --> AUTH
+    A2 --> REG
+    A3 --> REG
+    A3 --> FETCH
+
+    AUTH --> HTTP
+    REG  --> HTTP
+    FETCH --> HTTP
+
+    HTTP --> KAPI
+
+    AUTH   --> ENV
+    AUTH   <--> SESSION
+    REG    --> DB
+    REG    --> ARCH
+    A3     --> CSV
+```
+
 ## Prerequisites
 
 - macOS (arm64), Clang via Homebrew LLVM or Apple Clang 17+
