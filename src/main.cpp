@@ -4,6 +4,8 @@
 #include "http/curl_http_client.hpp"
 #include "zerodha/registry/instruments_fetcher.hpp"
 #include "zerodha/registry/token_registry.hpp"
+#include "zerodha/spot/index_registry.hpp"
+#include "zerodha/spot/spot_fetcher.hpp"
 #include "truedata/truedata_parser.hpp"
 #include "utils/env_loader.hpp"
 #include "utils/timezone.hpp"
@@ -454,19 +456,103 @@ static int cmd_load_truedata(std::string_view truedata_dir_arg,
     return 0;
 }
 
+// ── Spot subcommands ──────────────────────────────────────────────────────────
+
+static alpha::spot::SpotFetcher make_spot_fetcher(
+    const alpha::utils::EnvLoader& env,
+    const std::string& registry_path = "config/index_tokens.toml")
+{
+    auto http    = make_http();
+    auto session = make_session(env, http);
+    auto reg = alpha::spot::IndexRegistry::load(registry_path);
+    if (!reg) {
+        spdlog::error("Failed to load index registry: {}", reg.error().message);
+        std::exit(1);
+    }
+    return alpha::spot::SpotFetcher{http, session, std::move(*reg)};
+}
+
+// Print live last-traded price for one index.
+// Usage: spot-ltp <name>   e.g. spot-ltp NIFTY
+static int cmd_spot_ltp(const alpha::utils::EnvLoader& env, std::string_view name) {
+    auto fetcher = make_spot_fetcher(env);
+    auto result  = fetcher.fetch_ltp(name);
+    if (!result) {
+        spdlog::error("spot-ltp failed: {}", result.error().message);
+        return 1;
+    }
+    spdlog::info("{} LTP: {:.2f}", name, *result);
+    return 0;
+}
+
+// Print live OHLC for one index.
+// Usage: spot-ohlc <name>   e.g. spot-ohlc BANKNIFTY
+static int cmd_spot_ohlc(const alpha::utils::EnvLoader& env, std::string_view name) {
+    auto fetcher = make_spot_fetcher(env);
+    auto result  = fetcher.fetch_ohlc(name);
+    if (!result) {
+        spdlog::error("spot-ohlc failed: {}", result.error().message);
+        return 1;
+    }
+    const auto& b = *result;
+    spdlog::info("{} OHLC  last={:.2f}  O={:.2f}  H={:.2f}  L={:.2f}  C={:.2f}",
+                 name, b.last_price, b.open, b.high, b.low, b.close);
+    return 0;
+}
+
+// Fetch historical 1-min candles for one index and write to CSV.
+// Usage: spot-history <name> <from> <to>   e.g. spot-history NIFTY 2020-01-01 2026-01-01
+// Long ranges are auto-chunked into ≤59-day windows with 350ms pacing.
+static int cmd_spot_history(const alpha::utils::EnvLoader& env,
+                             std::string_view name,
+                             std::string_view from_date,
+                             std::string_view to_date) {
+    using namespace std::chrono;
+
+    const auto from_bounds = alpha::tz::session_bounds(parse_date(from_date));
+    const auto to_bounds   = alpha::tz::session_bounds(parse_date(to_date));
+    const auto from_tp     = system_clock::time_point{milliseconds{from_bounds.open_utc_ms}};
+    const auto to_tp       = system_clock::time_point{milliseconds{to_bounds.close_utc_ms}};
+
+    spdlog::info("spot-history  index={}  {} → {}", name, from_date, to_date);
+
+    auto fetcher = make_spot_fetcher(env);
+    auto result  = fetcher.fetch_history(name, from_tp, to_tp);
+    if (!result) {
+        spdlog::error("spot-history failed: {}", result.error().message);
+        return 1;
+    }
+
+    namespace fs = std::filesystem;
+    fs::create_directories("data/spot");
+    const auto out_path = std::format("data/spot/{}_{}_{}.csv", name, from_date, to_date);
+
+    std::ofstream f{out_path};
+    f << "timestamp_ms,open,high,low,close,volume\n";
+    for (const auto& c : *result)
+        f << std::format("{},{:.2f},{:.2f},{:.2f},{:.2f},{}\n",
+                         c.timestamp_ms, c.open, c.high, c.low, c.close, c.volume);
+
+    spdlog::info("Wrote {} candles → {}", result->size(), out_path);
+    return 0;
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 static void print_usage(std::string_view prog) {
     std::cerr
         << "Usage: " << prog << " <subcommand> [args]\n\n"
            "Subcommands:\n"
-           "  auth                            Authenticate with Kite (interactive)\n"
-           "  sync-instruments                Download today's NFO instruments → registry\n"
-           "  fetch-daily [YYYY-MM-DD]        Fetch all active NIFTY expiries for a date\n"
-           "                                    (omit date → uses today in IST)\n"
-           "  fetch-chain <exp> <from> <to>   Fetch one expiry over a custom date range\n"
-           "  test-fetch                      Smoke test: fetch NIFTY 50 index (no registry)\n"
-           "  load-truedata <dir> <YYYY-MM-DD> [under]  Parse TrueData bars for a date (default: NIFTY)\n\n";
+           "  auth                               Authenticate with Kite (interactive)\n"
+           "  sync-instruments                   Download today's NFO instruments → registry\n"
+           "  fetch-daily [YYYY-MM-DD]           Fetch all active NIFTY expiries for a date\n"
+           "                                       (omit date → uses today in IST)\n"
+           "  fetch-chain <exp> <from> <to>      Fetch one expiry over a custom date range\n"
+           "  test-fetch                         Smoke test: fetch NIFTY 50 index (no registry)\n"
+           "  load-truedata <dir> <YYYY-MM-DD> [under]  Parse TrueData bars for a date\n"
+           "  spot-ltp     <name>                Live last-traded price  (e.g. NIFTY)\n"
+           "  spot-ohlc    <name>                Live OHLC + last price\n"
+           "  spot-history <name> <from> <to>    Historical 1-min candles → data/spot/\n\n";
 }
 
 int main(int argc, char** argv) {
@@ -500,6 +586,25 @@ int main(int argc, char** argv) {
             return 1;
         }
         return cmd_load_truedata(argv[2], argv[3], argc >= 5 ? argv[4] : "");
+    }
+
+    if (subcmd == "spot-ltp") {
+        if (argc < 3) { std::cerr << "Usage: spot-ltp <name>  e.g. spot-ltp NIFTY\n"; return 1; }
+        return cmd_spot_ltp(env, argv[2]);
+    }
+
+    if (subcmd == "spot-ohlc") {
+        if (argc < 3) { std::cerr << "Usage: spot-ohlc <name>  e.g. spot-ohlc BANKNIFTY\n"; return 1; }
+        return cmd_spot_ohlc(env, argv[2]);
+    }
+
+    if (subcmd == "spot-history") {
+        if (argc < 5) {
+            std::cerr << "Usage: spot-history <name> <from> <to>\n"
+                         "  e.g. spot-history NIFTY 2020-01-01 2026-01-01\n";
+            return 1;
+        }
+        return cmd_spot_history(env, argv[2], argv[3], argv[4]);
     }
 
     std::cerr << "Unknown subcommand: " << subcmd << "\n\n";

@@ -11,8 +11,6 @@ namespace alpha::registry {
 
 namespace {
 
-// Returns the next comma-delimited token starting at pos, advancing pos past
-// the delimiter. On the last field, pos is set to npos.
 std::string_view next_field(std::string_view line, size_t& pos) {
     const size_t start = pos;
     const size_t comma = line.find(',', start);
@@ -32,8 +30,6 @@ T parse_num(std::string_view s, T fallback = T{}) noexcept {
     return (ec == std::errc{}) ? v : fallback;
 }
 
-// std::from_chars for float is available on Apple Clang >= Xcode 15 / LLVM 14+.
-// The user is on macOS Sequoia (Xcode 16), so this is safe.
 float parse_float(std::string_view s) noexcept {
     if (s.empty()) return 0.f;
     float v{};
@@ -45,26 +41,12 @@ float parse_float(std::string_view s) noexcept {
 
 // ── InstrumentsFetcher ────────────────────────────────────────────────────────
 
-InstrumentsFetcher::InstrumentsFetcher(
-    std::shared_ptr<http::IHttpClient>      http,
-    std::shared_ptr<auth::ISessionProvider> session)
-    : http_(std::move(http))
-    , session_(std::move(session))
-{}
-
 std::expected<InstrumentsFetcher::FetchResult, Error>
 InstrumentsFetcher::fetch(std::string_view exchange) {
-    auto session = session_->get_session();
-    if (!session) return std::unexpected(session.error());
-
     std::string url{kBaseUrl};
     if (!exchange.empty()) { url += '/'; url += exchange; }
 
-    auto resp = http_->get(
-        url,
-        {},
-        {{"Authorization", session->authorization_header()}});
-
+    auto resp = authorized_get(url);
     if (!resp) return std::unexpected(resp.error());
 
     spdlog::info("Instruments CSV: {} bytes (exchange={})",
@@ -87,7 +69,6 @@ InstrumentsFetcher::fetch_and_archive(std::string_view             exchange,
     auto result = fetch(exchange);
     if (!result) return result;
 
-    // data/instruments/NFO/20260504.csv
     const auto today = std::chrono::year_month_day{
         std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now())};
     const std::string filename = std::format("{:04}{:02}{:02}.csv",
@@ -115,10 +96,6 @@ InstrumentsFetcher::fetch_and_archive(std::string_view             exchange,
 bool InstrumentsFetcher::parse_row(std::string_view line, InstrumentRecord& r) {
     size_t pos = 0;
 
-    // Columns must appear in this fixed order (per Kite docs):
-    // instrument_token, exchange_token, tradingsymbol, name, last_price,
-    // expiry, strike, tick_size, lot_size, instrument_type, segment, exchange
-
     const auto f0  = next_field(line, pos); // instrument_token
     const auto f1  = next_field(line, pos); // exchange_token
     const auto f2  = next_field(line, pos); // tradingsymbol
@@ -132,7 +109,7 @@ bool InstrumentsFetcher::parse_row(std::string_view line, InstrumentRecord& r) {
     const auto f10 = next_field(line, pos); // segment
     const auto f11 = next_field(line, pos); // exchange
 
-    if (f2.empty() || f9.empty()) return false;  // mandatory fields
+    if (f2.empty() || f9.empty()) return false;
 
     r.instrument_token = parse_num<int32_t>(f0);
     r.exchange_token   = parse_num<int32_t>(f1);
@@ -147,7 +124,6 @@ bool InstrumentsFetcher::parse_row(std::string_view line, InstrumentRecord& r) {
     r.segment          = std::string(f10);
     r.exchange         = std::string(f11);
 
-    // strip trailing \r if the CSV uses CRLF line endings
     if (!r.exchange.empty() && r.exchange.back() == '\r')
         r.exchange.pop_back();
 
@@ -157,7 +133,7 @@ bool InstrumentsFetcher::parse_row(std::string_view line, InstrumentRecord& r) {
 std::expected<std::vector<InstrumentRecord>, Error>
 InstrumentsFetcher::parse_csv(std::string_view csv) {
     std::vector<InstrumentRecord> records;
-    records.reserve(50'000);  // NFO alone has ~40k active contracts
+    records.reserve(50'000);
 
     size_t line_start = 0;
     bool   first_line = true;
@@ -172,11 +148,7 @@ InstrumentsFetcher::parse_csv(std::string_view csv) {
 
         if (line.empty()) continue;
 
-        // Skip the header row
-        if (first_line) {
-            first_line = false;
-            continue;
-        }
+        if (first_line) { first_line = false; continue; }
 
         InstrumentRecord rec;
         if (parse_row(line, rec))

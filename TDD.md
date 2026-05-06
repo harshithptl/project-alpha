@@ -1,9 +1,9 @@
 # Project Alpha — Technical Design Document (TDD)
 
-**Version:** 0.3 (Living Document — Updated Post-Implementation)
+**Version:** 0.4 (Living Document — Updated Post-Implementation)
 **Author:** Lead Developer
-**Date:** 2026-05-04
-**Status:** Engine v1 shipped. Next: TrueData parser → backtesting engine → iron butterfly strategy.
+**Date:** 2026-05-06
+**Status:** Spot price capture shipped. Next: backtesting engine → iron butterfly strategy.
 
 ---
 
@@ -14,7 +14,7 @@
 | HTTP layer (libcurl RAII) | ✅ Done | `src/http/curl_http_client.cpp` |
 | Kite Connect auth + session cache | ✅ Done | `src/zerodha/auth/kite/` — SHA-256 checksum, `.session.json` |
 | Instrument registry (SQLite WAL) | ✅ Done | `src/zerodha/registry/` — STRICT tables, batch upsert |
-| Candle fetcher (`KiteFetcher`) | ✅ Done | `src/zerodha/fetcher/kite_fetcher.cpp` — 1-min OHLCV+OI |
+| Candle fetcher (`KiteFetcher`) | ✅ Done | Refactored to inherit `KiteApiBase`; same public API |
 | CLI: `auth` | ✅ Done | Interactive OAuth — paste request_token from browser |
 | CLI: `sync-instruments` | ✅ Done | Downloads NFO CSV, archives to `data/instruments/`, upserts registry |
 | CLI: `fetch-daily` | ✅ Done | All active NIFTY expiries for a date; idempotent `.tmp`→`.csv` rename |
@@ -24,7 +24,10 @@
 | Idempotent output | ✅ Done | `.tmp` file + atomic rename; skip completed `.csv` files |
 | Daily automation (launchd) | ✅ Done | `scripts/daily-fetch.sh` + launchd plist — fires 11:00 AM Mon–Fri |
 | TrueData CSV parser | ✅ Done | mmap + `from_chars` + parallel load; flat `data/trueData/` dir, multi-date files, per-row date parsing |
-| NIFTY spot price capture | ⬜ Next | Token 256265; needed for ATM strike selection |
+| `KiteApiBase` (OOP refactor) | ✅ Done | Base class: `authorized_get` + `parse_candle_response`; `KiteFetcher`, `InstrumentsFetcher`, `SpotFetcher` all inherit it |
+| Index spot price capture | ✅ Done | `SpotFetcher`: live LTP/OHLC (`/quote/ltp`, `/quote/ohlc`) + historical candles with 59-day chunking. Config-driven via `config/index_tokens.toml` |
+| CLI: `spot-ltp`, `spot-ohlc` | ✅ Done | Live index quotes |
+| CLI: `spot-history` | ✅ Done | Historical candles → `data/spot/<name>_<from>_<to>.csv` |
 | Backtesting engine (C++) | ⬜ Planned | Load option chain + spot; simulate iron butterfly |
 | Iron butterfly strategy | ⬜ Planned | 0DTE Tuesday, ATM sell + OTM wings |
 | Parquet storage (Phase 3) | ⬜ Planned | Replace CSV; ~5-10x compression, mmap-friendly |
@@ -240,9 +243,11 @@ project-alpha/
 ├── .clangd
 ├── .env.example
 ├── TDD.md
+├── config/
+│   └── index_tokens.toml             # NIFTY/BANKNIFTY/VIX token+symbol mapping (user-maintainable)
 │
 ├── src/
-│   ├── main.cpp                      # CLI: auth, sync-instruments, fetch-daily, fetch-chain, load-truedata
+│   ├── main.cpp                      # CLI dispatcher (all subcommands)
 │   │
 │   ├── core/                         # Shared types — no external dependencies
 │   │   ├── error.hpp                 # Error struct + Code enum
@@ -257,30 +262,35 @@ project-alpha/
 │   │   └── timezone.hpp              # IST ↔ UTC using fixed kISTOffset
 │   │
 │   ├── zerodha/                      # All Kite Connect / Zerodha code
+│   │   ├── kite_api_base.{hpp,cpp}   # Base class: authorized_get + parse_candle_response
 │   │   ├── auth/
 │   │   │   ├── session.hpp           # Session struct (token, expiry, user info)
 │   │   │   ├── i_session_provider.hpp # Abstract session interface
 │   │   │   └── kite/
-│   │   │       ├── kite_credentials.hpp         # API key + secret
-│   │   │       ├── kite_auth_flow.{hpp,cpp}     # OAuth URL, stdin prompt, SHA-256 checksum
-│   │   │       └── kite_session_provider.{hpp,cpp} # Session cache (.session.json)
+│   │   │       ├── kite_credentials.hpp
+│   │   │       ├── kite_auth_flow.{hpp,cpp}
+│   │   │       └── kite_session_provider.{hpp,cpp}
 │   │   ├── fetcher/
-│   │   │   └── kite_fetcher.{hpp,cpp}  # historical_data request + simdjson parser
-│   │   └── registry/
-│   │       ├── instrument_record.hpp          # InstrumentRecord struct
-│   │       ├── instruments_fetcher.{hpp,cpp}  # Download + archive NFO CSV
-│   │       └── token_registry.{hpp,cpp}       # SQLite-backed token lookup
+│   │   │   └── kite_fetcher.{hpp,cpp}  # : KiteApiBase — option candle fetch
+│   │   ├── registry/
+│   │   │   ├── instrument_record.hpp
+│   │   │   ├── instruments_fetcher.{hpp,cpp}  # : KiteApiBase — NFO CSV download
+│   │   │   └── token_registry.{hpp,cpp}
+│   │   └── spot/
+│   │       ├── index_registry.{hpp,cpp}  # TOML-driven name→{token,symbol} mapping
+│   │       └── spot_fetcher.{hpp,cpp}    # : KiteApiBase — live LTP/OHLC + historical
 │   │
 │   └── truedata/                     # TrueData historical CSV parser
-│       ├── instrument_meta.hpp       # InstrumentMeta struct, OptionType enum
-│       ├── truedata_parser.hpp       # parse_filename, parse_file, load_day, DayStore
-│       └── truedata_parser.cpp       # mmap + from_chars parser, parallel load via std::async
+│       ├── instrument_meta.hpp
+│       ├── truedata_parser.hpp
+│       └── truedata_parser.cpp       # mmap + from_chars, parallel load via std::async
 │
 └── data/                             # gitignored
     ├── .session.json                 # Cached Kite access token
     ├── instruments/                  # Daily archived NFO instrument CSVs
-    ├── chains/                       # Output — one CSV per expiry per date
-    ├── trueData/                     # TrueData exports: NSE_OPT_1MIN_YYYYMMDD/
+    ├── chains/                       # Option chain CSVs — one per expiry per date
+    ├── spot/                         # Index historical candle CSVs from spot-history
+    ├── trueData/                     # 59,459 flat TrueData CSV files (one per instrument)
     └── registry.db                   # SQLite instrument registry
 ```
 
@@ -294,7 +304,7 @@ project-alpha/
 | `simdjson` | SIMD JSON parsing — on-demand zero-copy API | Integrated |
 | `sqlite3` | Token registry | Integrated |
 | `spdlog` | Structured logging | Integrated |
-| `toml++` | Config parsing | Linked (config.toml not yet used) |
+| `toml++` | Config parsing | Integrated — `config/index_tokens.toml` loaded by `IndexRegistry` |
 | `OpenSSL` | SHA-256 for Kite checksum | Integrated |
 | `libarrow` + `libparquet` | Parquet I/O (Phase 3) | Not yet |
 
@@ -340,14 +350,44 @@ std::vector<OptionSeries> load_truedata_expiry(
 
 ---
 
-### Task 2: NIFTY Spot Price Capture
+### Task 2: Index Spot Price Capture ✅ Done
 
-The ATM strike for iron butterfly entry is determined by the NIFTY 50 index level at ~09:15 IST. This needs to be captured alongside the daily option chain fetch.
+**Implemented:** `src/zerodha/spot/` + `config/index_tokens.toml`
 
-**Approach:**
-- Instrument token 256265 = NIFTY 50 index
-- Fetch 1-minute candles for the trading day alongside `fetch-daily`
-- Write to `data/chains/NIFTY_spot_<date>.csv` or embed in the chain CSV as a synthetic row
+**Architecture (`KiteApiBase` inheritance hierarchy):**
+```
+KiteApiBase  (authorized_get + parse_candle_response)
+  ├── KiteFetcher        — option historical candles
+  ├── InstrumentsFetcher — NFO instruments list
+  └── SpotFetcher        — live quotes + index historical candles
+```
+
+**`config/index_tokens.toml`** (user-maintainable, no recompile):
+```toml
+[NIFTY]    token = 256265  symbol = "NSE:NIFTY 50"
+[BANKNIFTY] token = 260105 symbol = "NSE:NIFTY BANK"
+[VIX]      token = 264969  symbol = "NSE:INDIA VIX"
+```
+
+**Live quotes (market hours only):**
+```bash
+./build/alpha-ingest spot-ltp  NIFTY        # last traded price
+./build/alpha-ingest spot-ohlc BANKNIFTY    # OHLC + last price
+```
+
+**Historical candles (years of data, auto-chunked):**
+```bash
+./build/alpha-ingest spot-history NIFTY 2020-01-01 2026-01-01
+# → data/spot/NIFTY_2020-01-01_2026-01-01.csv
+```
+
+Rate limit: 59-day chunks, 350ms between chunks (~39 calls for 6 years ≈ 21 seconds total).
+
+Output format (same `CandleRecord` layout as option chain CSVs):
+```
+timestamp_ms,open,high,low,close,volume
+1577691900000,12221.65,12241.10,12210.50,12227.00,0
+```
 
 ---
 

@@ -9,7 +9,18 @@ TODAY=$(date +%Y-%m-%d)
 LOG_FILE="$PROJECT_DIR/logs/fetch-${TODAY}.log"
 mkdir -p "$PROJECT_DIR/logs"
 
-notify() { osascript -e "display notification \"$1\" with title \"project-alpha\"" 2>/dev/null || true; }
+notify() {
+    # terminal-notifier (brew install terminal-notifier) is the most reliable
+    # method from launchd — it's a registered macOS app with its own Notifications entry.
+    # Falls back to osascript which appears under "Script Editor" in System Settings.
+    if command -v terminal-notifier &>/dev/null; then
+        terminal-notifier -title "project-alpha" -message "$1" -sound Glass 2>/dev/null || true
+    else
+        /usr/bin/osascript - <<OSASCRIPT 2>/dev/null || true
+display notification "$1" with title "project-alpha" sound name "Glass"
+OSASCRIPT
+    fi
+}
 
 exec >> "$LOG_FILE" 2>&1
 

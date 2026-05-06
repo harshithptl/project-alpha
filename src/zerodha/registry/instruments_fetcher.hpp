@@ -1,8 +1,6 @@
 #pragma once
+#include "../kite_api_base.hpp"
 #include "instrument_record.hpp"
-#include "../auth/i_session_provider.hpp"
-#include "../../http/i_http_client.hpp"
-#include "../../core/error.hpp"
 #include <expected>
 #include <filesystem>
 #include <memory>
@@ -12,10 +10,7 @@
 
 namespace alpha::registry {
 
-class InstrumentsFetcher {
-    std::shared_ptr<http::IHttpClient>      http_;
-    std::shared_ptr<auth::ISessionProvider> session_;
-
+class InstrumentsFetcher : public zerodha::KiteApiBase {
     static constexpr std::string_view kBaseUrl = "https://api.kite.trade/instruments";
 
     [[nodiscard]] static std::expected<std::vector<InstrumentRecord>, Error>
@@ -30,7 +25,8 @@ public:
     };
 
     InstrumentsFetcher(std::shared_ptr<http::IHttpClient>      http,
-                       std::shared_ptr<auth::ISessionProvider> session);
+                       std::shared_ptr<auth::ISessionProvider> session)
+        : KiteApiBase(std::move(http), std::move(session)) {}
 
     // Download instruments for one exchange (e.g. "NFO") or all exchanges ("").
     // libcurl decompresses the gzip transparently; response.body is plain CSV.
@@ -40,7 +36,7 @@ public:
     // Convenience: fetch + write raw CSV to data/instruments/{exchange}/YYYYMMDD.csv.
     // Creates parent directories as needed.
     [[nodiscard]] std::expected<FetchResult, Error>
-    fetch_and_archive(std::string_view       exchange,
+    fetch_and_archive(std::string_view             exchange,
                       const std::filesystem::path& archive_root);
 };
 

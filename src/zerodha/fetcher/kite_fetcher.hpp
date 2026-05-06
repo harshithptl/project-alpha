@@ -1,26 +1,17 @@
 #pragma once
+#include "../kite_api_base.hpp"
 #include "../../core/candle_record.hpp"
-#include "../auth/i_session_provider.hpp"
-#include "../../http/i_http_client.hpp"
-#include "../../core/error.hpp"
 #include <chrono>
 #include <cstdint>
 #include <expected>
 #include <memory>
-#include <string_view>
 #include <vector>
 
 namespace alpha::fetcher {
 
-class KiteFetcher {
-    std::shared_ptr<http::IHttpClient>      http_;
-    std::shared_ptr<auth::ISessionProvider> session_;
-
+class KiteFetcher : public zerodha::KiteApiBase {
     static constexpr std::string_view kHistoricalBase =
         "https://api.kite.trade/instruments/historical";
-
-    [[nodiscard]] std::expected<std::vector<CandleRecord>, Error>
-    parse_candles(std::string_view json) const;
 
 public:
     struct Request {
@@ -31,7 +22,8 @@ public:
     };
 
     KiteFetcher(std::shared_ptr<http::IHttpClient>      http,
-                std::shared_ptr<auth::ISessionProvider> session);
+                std::shared_ptr<auth::ISessionProvider> session)
+        : KiteApiBase(std::move(http), std::move(session)) {}
 
     // Fetches 1-minute OHLCV+OI candles for the given instrument and UTC window.
     // from_utc / to_utc are converted to IST strings internally before calling the API.

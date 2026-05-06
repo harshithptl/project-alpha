@@ -59,9 +59,12 @@ add_library(alpha-core STATIC
     src/http/curl_http_client.cpp
     src/zerodha/auth/kite/kite_auth_flow.cpp
     src/zerodha/auth/kite/kite_session_provider.cpp
+    src/zerodha/kite_api_base.cpp
     src/zerodha/fetcher/kite_fetcher.cpp
     src/zerodha/registry/instruments_fetcher.cpp
     src/zerodha/registry/token_registry.cpp
+    src/zerodha/spot/index_registry.cpp
+    src/zerodha/spot/spot_fetcher.cpp
     src/utils/sha256.cpp
     src/truedata/truedata_parser.cpp
 )

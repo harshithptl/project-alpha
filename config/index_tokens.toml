@@ -1,0 +1,17 @@
+# Kite instrument tokens for NSE indices.
+# token  = instrument_token used in GET /instruments/historical/:token/minute
+# symbol = "EXCHANGE:TRADINGSYMBOL" used in GET /quote/ltp and /quote/ohlc
+#
+# Add new indices here — no recompilation needed.
+
+[NIFTY]
+token  = 256265
+symbol = "NSE:NIFTY 50"
+
+[BANKNIFTY]
+token  = 260105
+symbol = "NSE:NIFTY BANK"
+
+[VIX]
+token  = 264969
+symbol = "NSE:INDIA VIX"
