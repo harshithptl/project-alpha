@@ -383,23 +383,34 @@ static int cmd_fetch_daily(const alpha::utils::EnvLoader& env, std::string_view 
     return grand_failed > 0 ? 1 : 0;
 }
 
-// Load and parse a TrueData NSE_OPT_1MIN_YYYYMMDD directory.
+// Load and parse TrueData bars for a specific trading date from the flat trueData directory.
 // Prints instrument count, total bar count, arena size, and a sample of series.
 //
-// Usage: load-truedata <day_dir> [underlying]
-//   e.g. load-truedata data/trueData/NSE_OPT_1MIN_20221006 NIFTY
-static int cmd_load_truedata(std::string_view day_dir_arg,
+// Usage: load-truedata <truedata_dir> <YYYY-MM-DD> [underlying]
+//   e.g. load-truedata data/trueData 2022-10-06 NIFTY
+static int cmd_load_truedata(std::string_view truedata_dir_arg,
+                              std::string_view date_arg,
                               std::string_view underlying_arg) {
     using namespace std::chrono;
     namespace fs = std::filesystem;
 
+    if (date_arg.empty()) {
+        std::cerr << "Usage: load-truedata <truedata_dir> <YYYY-MM-DD> [underlying]\n";
+        return 1;
+    }
+
     const std::string underlying = underlying_arg.empty() ? "NIFTY"
                                                           : std::string(underlying_arg);
+    const auto trading_date = parse_date(date_arg);
 
-    spdlog::info("Loading TrueData  dir={}  underlying={}", day_dir_arg, underlying);
+    spdlog::info("Loading TrueData  dir={}  date={}  underlying={}",
+                 truedata_dir_arg,
+                 std::format("{:%Y-%m-%d}", trading_date),
+                 underlying);
 
     const auto t0 = steady_clock::now();
-    auto result   = alpha::truedata::load_day(fs::path(day_dir_arg), underlying);
+    auto result   = alpha::truedata::load_day(
+                        fs::path(truedata_dir_arg), underlying, trading_date);
     const auto elapsed_ms = duration_cast<milliseconds>(steady_clock::now() - t0).count();
 
     if (!result) {
@@ -455,7 +466,7 @@ static void print_usage(std::string_view prog) {
            "                                    (omit date → uses today in IST)\n"
            "  fetch-chain <exp> <from> <to>   Fetch one expiry over a custom date range\n"
            "  test-fetch                      Smoke test: fetch NIFTY 50 index (no registry)\n"
-           "  load-truedata <dir> [under]     Parse a TrueData day directory (default: NIFTY)\n\n";
+           "  load-truedata <dir> <YYYY-MM-DD> [under]  Parse TrueData bars for a date (default: NIFTY)\n\n";
 }
 
 int main(int argc, char** argv) {
@@ -483,12 +494,12 @@ int main(int argc, char** argv) {
     }
 
     if (subcmd == "load-truedata") {
-        if (argc < 3) {
-            std::cerr << "Usage: load-truedata <day_dir> [underlying]\n"
-                         "  e.g. load-truedata data/trueData/NSE_OPT_1MIN_20221006 NIFTY\n";
+        if (argc < 4) {
+            std::cerr << "Usage: load-truedata <truedata_dir> <YYYY-MM-DD> [underlying]\n"
+                         "  e.g. load-truedata data/trueData 2022-10-06 NIFTY\n";
             return 1;
         }
-        return cmd_load_truedata(argv[2], argc >= 4 ? argv[3] : "");
+        return cmd_load_truedata(argv[2], argv[3], argc >= 5 ? argv[4] : "");
     }
 
     std::cerr << "Unknown subcommand: " << subcmd << "\n\n";

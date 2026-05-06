@@ -8,7 +8,6 @@
 #include <optional>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <thread>
 #include <unistd.h>
 
 namespace alpha::truedata {
@@ -82,7 +81,7 @@ std::expected<InstrumentMeta, Error> parse_filename(std::string_view stem) {
 // ─── parse_file ───────────────────────────────────────────────────────────────
 
 std::expected<std::vector<CandleRecord>, Error>
-parse_file(const std::filesystem::path& path) {
+parse_file(const std::filesystem::path& path, int target_yyyymmdd) {
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0)
         return std::unexpected(Error{Error::Code::io_file_not_found, path.string()});
@@ -109,19 +108,29 @@ parse_file(const std::filesystem::path& path) {
     const char* p   = data;
     const char* eof = data + sz;
 
-    int64_t date_base_ms = 0;
-    bool    date_init    = false;
+    // Each file spans multiple trading days — cache the last parsed date so we
+    // only recompute the UTC base when the date field actually changes.
+    int     last_yyyymmdd = 0;
+    int64_t date_base_ms  = 0;
 
     while (p < eof) {
         // Skip blank lines and line endings between rows
         while (p < eof && (*p == '\r' || *p == '\n')) ++p;
         if (p + 15 > eof) break;  // shortest valid line: "YYYYMMDD,HH:MM," = 15 chars
 
-        // Compute date base from the YYYYMMDD of the first row — reused for every row.
-        // TrueData day-partitioned files have a single date per file.
-        if (!date_init) {
-            date_base_ms = yyyymmdd_base_ms(p);
-            date_init    = true;
+        // Parse YYYYMMDD from the row (8 chars + comma = 9 total).
+        const int row_date = parse_int_n(p, 8);
+
+        // If filtering by a target date, skip non-matching rows cheaply.
+        if (target_yyyymmdd != 0 && row_date != target_yyyymmdd) {
+            while (p < eof && *p != '\n') ++p;
+            continue;
+        }
+
+        // Recompute the UTC base only when the date changes (most rows: cache hit).
+        if (row_date != last_yyyymmdd) {
+            date_base_ms  = yyyymmdd_base_ms(p);
+            last_yyyymmdd = row_date;
         }
         p += 9;  // skip "YYYYMMDD,"
 
@@ -136,7 +145,7 @@ parse_file(const std::filesystem::path& path) {
 
         // Parse open,high,low,close (float) then volume,oi (int32).
         // from_chars: no locale, no allocation, branch-predictor-friendly hot path.
-        CandleRecord r{.timestamp_ms = ts_ms};
+        CandleRecord r{.timestamp_ms = ts_ms, .open = 0, .high = 0, .low = 0, .close = 0, .volume = 0, .oi = 0};
         bool ok = true;
 
         auto parse_f = [&](float& out) noexcept {
@@ -171,26 +180,36 @@ parse_file(const std::filesystem::path& path) {
 // ─── load_day ─────────────────────────────────────────────────────────────────
 
 std::expected<DayStore, Error>
-load_day(const std::filesystem::path& day_dir, std::string_view underlying) {
-    // Extract YYYYMMDD from directory name: last 8 chars of "NSE_OPT_1MIN_YYYYMMDD"
-    const auto dir_name = day_dir.filename().string();
-    if (dir_name.size() < 8)
-        return std::unexpected(Error::parse("unexpected dir name: " + dir_name));
+load_day(const std::filesystem::path& truedata_dir,
+         std::string_view             underlying,
+         std::chrono::year_month_day  trading_date) {
+    // Target date as integer for fast filename comparison and row filtering.
+    const int target_yyyymmdd =
+          static_cast<int>(trading_date.year())       * 10000
+        + static_cast<unsigned>(trading_date.month()) * 100
+        + static_cast<unsigned>(trading_date.day());
 
-    const char* ds = dir_name.c_str() + dir_name.size() - 8;
-    const auto trading_date =
-        year{parse_int_n(ds, 4)}
-      / month{static_cast<unsigned>(parse_int_n(ds + 4, 2))}
-      / day{static_cast<unsigned>(parse_int_n(ds + 6, 2))};
-
-    // Single directory scan — collect all matching .csv paths before touching files.
+    // Scan the flat trueData directory.
+    // Only keep files whose expiry (YYMMDD in filename) >= trading_date —
+    // files whose contract expired before the target date have no bars for it.
     const std::string prefix{underlying};
     std::vector<std::filesystem::path> files;
-    for (const auto& entry : std::filesystem::directory_iterator(day_dir)) {
+    for (const auto& entry : std::filesystem::directory_iterator(truedata_dir)) {
         if (!entry.is_regular_file()) continue;
         const auto& fpath = entry.path();
         if (fpath.extension() != ".csv") continue;
-        if (fpath.stem().string().starts_with(prefix)) files.push_back(fpath);
+        const auto stem = fpath.stem().string();
+        if (!stem.starts_with(prefix)) continue;
+
+        // Expiry YYMMDD starts right after the underlying prefix (e.g. after "NIFTY").
+        if (stem.size() < prefix.size() + 6) continue;
+        const char* yy = stem.data() + prefix.size();
+        const int expiry_yyyymmdd = (2000 + parse_int_n(yy, 2)) * 10000
+                                  + parse_int_n(yy + 2, 2) * 100
+                                  + parse_int_n(yy + 4, 2);
+        if (expiry_yyyymmdd < target_yyyymmdd) continue;
+
+        files.push_back(fpath);
     }
 
     DayStore store;
@@ -209,10 +228,11 @@ load_day(const std::filesystem::path& day_dir, std::string_view underlying) {
     futures.reserve(files.size());
 
     for (const auto& fpath : files) {
-        futures.push_back(std::async(std::launch::async, [fpath]() -> std::optional<Parsed> {
+        futures.push_back(std::async(std::launch::async,
+                [fpath, target_yyyymmdd]() -> std::optional<Parsed> {
             auto meta_r = parse_filename(fpath.stem().string());
             if (!meta_r) return std::nullopt;
-            auto bars_r = parse_file(fpath);
+            auto bars_r = parse_file(fpath, target_yyyymmdd);
             if (!bars_r || bars_r->empty()) return std::nullopt;
             return Parsed{std::move(*meta_r), std::move(*bars_r)};
         }));

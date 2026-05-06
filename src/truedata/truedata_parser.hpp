@@ -16,11 +16,12 @@ namespace alpha::truedata {
 parse_filename(std::string_view stem);
 
 // Parse one TrueData CSV file into a vector of CandleRecords.
+// Each row's YYYYMMDD is parsed individually — files span multiple trading days.
+// If target_yyyymmdd != 0, only rows matching that date are returned.
 // Timestamps are converted from IST (YYYYMMDD,HH:MM) to UTC epoch milliseconds.
-// Date base is computed once from the first data row — zero per-row date math.
 // Uses mmap + manual pointer scanning: no heap allocation during parse, no getline.
 [[nodiscard]] std::expected<std::vector<fetcher::CandleRecord>, Error>
-parse_file(const std::filesystem::path& path);
+parse_file(const std::filesystem::path& path, int target_yyyymmdd = 0);
 
 // Flat store for one trading day — single contiguous allocation for all bars.
 // std::span into arena remains valid across moves (vector move preserves data pointer).
@@ -35,10 +36,13 @@ struct DayStore {
     std::vector<Series> series;  // sorted: strike ASC, CE(0) before PE(1)
 };
 
-// Scan a NSE_OPT_1MIN_YYYYMMDD directory, filter by underlying prefix, and parse
-// all matching .csv files in parallel (std::async / GCD thread pool on macOS).
+// Scan the flat trueData directory, filter files by underlying prefix and
+// expiry >= trading_date, then parse all matching files in parallel
+// (std::async / GCD thread pool on macOS), extracting only bars for trading_date.
 // Returns a DayStore with a single arena allocation covering all parsed bars.
 [[nodiscard]] std::expected<DayStore, Error>
-load_day(const std::filesystem::path& day_dir, std::string_view underlying);
+load_day(const std::filesystem::path& truedata_dir,
+         std::string_view             underlying,
+         std::chrono::year_month_day  trading_date);
 
 } // namespace alpha::truedata

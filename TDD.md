@@ -22,8 +22,8 @@
 | CLI: `test-fetch` | ✅ Done | Smoke test — NIFTY 50 index candles |
 | Retry logic | ✅ Done | `fetch_with_retry()` — 3 retries, 1s→2s→4s exponential backoff |
 | Idempotent output | ✅ Done | `.tmp` file + atomic rename; skip completed `.csv` files |
-| Daily automation (launchd) | ✅ Done | `scripts/daily-fetch.sh` + launchd plist — fires 09:15 AM Mon–Fri |
-| TrueData CSV parser | ⬜ Next | Parse historical data from TrueData (see §TrueData below) |
+| Daily automation (launchd) | ✅ Done | `scripts/daily-fetch.sh` + launchd plist — fires 11:00 AM Mon–Fri |
+| TrueData CSV parser | ✅ Done | mmap + `from_chars` + parallel load; flat `data/trueData/` dir, multi-date files, per-row date parsing |
 | NIFTY spot price capture | ⬜ Next | Token 256265; needed for ATM strike selection |
 | Backtesting engine (C++) | ⬜ Planned | Load option chain + spot; simulate iron butterfly |
 | Iron butterfly strategy | ⬜ Planned | 0DTE Tuesday, ATM sell + OTM wings |
