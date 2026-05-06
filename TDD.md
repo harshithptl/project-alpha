@@ -12,9 +12,9 @@
 | Component | Status | Notes |
 |---|---|---|
 | HTTP layer (libcurl RAII) | ✅ Done | `src/http/curl_http_client.cpp` |
-| Kite Connect auth + session cache | ✅ Done | `src/auth/kite/` — SHA-256 checksum, `.session.json` |
-| Instrument registry (SQLite WAL) | ✅ Done | `src/registry/` — STRICT tables, batch upsert |
-| Candle fetcher (`KiteFetcher`) | ✅ Done | `src/fetcher/kite_fetcher.cpp` — 1-min OHLCV+OI |
+| Kite Connect auth + session cache | ✅ Done | `src/zerodha/auth/kite/` — SHA-256 checksum, `.session.json` |
+| Instrument registry (SQLite WAL) | ✅ Done | `src/zerodha/registry/` — STRICT tables, batch upsert |
+| Candle fetcher (`KiteFetcher`) | ✅ Done | `src/zerodha/fetcher/kite_fetcher.cpp` — 1-min OHLCV+OI |
 | CLI: `auth` | ✅ Done | Interactive OAuth — paste request_token from browser |
 | CLI: `sync-instruments` | ✅ Done | Downloads NFO CSV, archives to `data/instruments/`, upserts registry |
 | CLI: `fetch-daily` | ✅ Done | All active NIFTY expiries for a date; idempotent `.tmp`→`.csv` rename |
@@ -22,6 +22,7 @@
 | CLI: `test-fetch` | ✅ Done | Smoke test — NIFTY 50 index candles |
 | Retry logic | ✅ Done | `fetch_with_retry()` — 3 retries, 1s→2s→4s exponential backoff |
 | Idempotent output | ✅ Done | `.tmp` file + atomic rename; skip completed `.csv` files |
+| Daily automation (launchd) | ✅ Done | `scripts/daily-fetch.sh` + launchd plist — fires 09:15 AM Mon–Fri |
 | TrueData CSV parser | ⬜ Next | Parse historical data from TrueData (see §TrueData below) |
 | NIFTY spot price capture | ⬜ Next | Token 256265; needed for ATM strike selection |
 | Backtesting engine (C++) | ⬜ Planned | Load option chain + spot; simulate iron butterfly |

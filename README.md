@@ -89,17 +89,34 @@ cp .env.example .env
 ./build/alpha-ingest test-fetch
 ```
 
-### Daily workflow (from the US)
+### Daily workflow (from the US) — automated
 
-Indian market closes at 15:30 IST (~05:00 EST). Run this once per day:
+Indian market closes at 15:30 IST ≈ 06:00 EDT. A `launchd` agent fires at **09:15 AM local time Mon–Fri** automatically.
 
+**One-time setup (already done if you cloned this repo):**
 ```bash
-cd ~/Personal/project-alpha && \
-caffeinate -i ./build/alpha-ingest sync-instruments && \
-caffeinate -i ./build/alpha-ingest fetch-daily $(date +%Y-%m-%d)
+cp scripts/com.projectalpha.daily.plist ~/Library/LaunchAgents/
+launchctl load ~/Library/LaunchAgents/com.projectalpha.daily.plist
+```
+
+**Daily action (yours — ~30 seconds):**
+```bash
+# Each morning after 06:00 EDT, before 09:15 AM:
+./build/alpha-ingest auth   # interactive OAuth — paste request_token from browser
+```
+
+The `launchd` agent then runs at 09:15 AM:
+```bash
+./build/alpha-ingest sync-instruments
+./build/alpha-ingest fetch-daily $(date +%Y-%m-%d)
 ```
 
 Output lands in `data/chains/<expiry>_<date>.csv` — one file per active expiry.
+A macOS notification fires on completion (or on auth failure).
+
+> **Why you must auth on the same day:** Kite tokens expire at 06:00 IST (00:30 UTC).
+> Instrument tokens for expired contracts are purged from the NFO list the next business day —
+> running `sync-instruments` after expiry will miss those contracts permanently.
 
 ## Output format
 
