@@ -358,7 +358,14 @@ static int cmd_fetch_daily(const alpha::utils::EnvLoader& env, std::string_view 
 
         f.close();
 
-        if (failed == 0) {
+        if (failed == 0 && candles == 0 && ok > 0) {
+            // All instruments returned success but zero candles — trading holiday or
+            // market was closed for this date. Don't write an empty CSV.
+            fs::remove(tmp_path);
+            spdlog::warn("  {} → 0 candles across all {} instruments — "
+                         "trading holiday or non-trading day, skipping file.",
+                         expiry, ok);
+        } else if (failed == 0) {
             fs::rename(tmp_path, out_path);
             spdlog::info("  {} → {} candles  ✓  {}", expiry, candles, out_path);
         } else {

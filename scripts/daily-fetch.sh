@@ -14,6 +14,8 @@ exec >> "$LOG_FILE" 2>&1
 echo ""
 echo "--- $(date -u +%Y-%m-%dT%H:%M:%SZ) ---"
 
+trap 'notify "FAILED — check logs/daily-fetch.log"' ERR
+
 # Weekday check in IST (market is closed on weekends)
 DOW=$(TZ=Asia/Kolkata date +%u)   # 1=Mon … 7=Sun
 if [[ $DOW -ge 6 ]]; then
@@ -21,9 +23,25 @@ if [[ $DOW -ge 6 ]]; then
     exit 0
 fi
 
-if [[ ! -f "$PROJECT_DIR/data/.session.json" ]]; then
+SESSION="$PROJECT_DIR/data/.session.json"
+if [[ ! -f "$SESSION" ]]; then
     echo "ERROR: No session file. Run: ./build/alpha-ingest auth"
     notify "Auth needed — run ./build/alpha-ingest auth"
+    exit 1
+fi
+
+# Check session has not expired (parse expires_at_unix from the JSON)
+EXPIRES=$(python3 -c "
+import json, sys
+try:
+    print(json.load(open('$SESSION')).get('expires_at_unix', 0))
+except Exception:
+    print(0)
+" 2>/dev/null || echo 0)
+NOW=$(date +%s)
+if [[ "${EXPIRES:-0}" -le "$NOW" ]]; then
+    echo "ERROR: Kite session expired. Run: ./build/alpha-ingest auth"
+    notify "Auth needed — session expired"
     exit 1
 fi
 
