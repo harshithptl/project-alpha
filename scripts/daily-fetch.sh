@@ -33,10 +33,13 @@ echo "════════════════════════�
 
 trap 'echo ""; echo "✗ FAILED at $(date -u +%Y-%m-%dT%H:%M:%SZ) UTC — see above for error"; notify "FAILED — check logs/fetch-${TODAY}.log"' ERR
 
-# Weekday check in IST (market is closed on weekends)
-DOW=$(TZ=Asia/Kolkata date +%u)   # 1=Mon … 7=Sun
+# Weekday check using local (US) date — TODAY is already a US date and the
+# Kite API returns completed candles for any past date regardless of call time.
+# Using IST here was wrong: after ~6:30 PM EDT the IST clock rolls to Saturday,
+# blocking valid Friday manual runs even though the data is available.
+DOW=$(date +%u)   # 1=Mon … 7=Sun (local time)
 if [[ $DOW -ge 6 ]]; then
-    echo "Market closed — weekend in IST. Nothing to fetch."
+    echo "Market closed — weekend. Nothing to fetch."
     exit 0
 fi
 
