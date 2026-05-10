@@ -73,8 +73,8 @@ Testing/
 data/.session.json
 
 # Runtime data (fetched archive, registry, logs)
-data/
-logs/
+/data/
+/logs/
 
 # macOS
 .DS_Store

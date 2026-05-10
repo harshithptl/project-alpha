@@ -180,14 +180,21 @@ parse_file(const std::filesystem::path& path, int target_yyyymmdd) {
 // ─── load_day ─────────────────────────────────────────────────────────────────
 
 std::expected<DayStore, Error>
-load_day(const std::filesystem::path& truedata_dir,
-         std::string_view             underlying,
-         std::chrono::year_month_day  trading_date) {
+load_day(const std::filesystem::path&               truedata_dir,
+         std::string_view                           underlying,
+         std::chrono::year_month_day                trading_date,
+         std::optional<std::chrono::year_month_day> expiry_filter) {
     // Target date as integer for fast filename comparison and row filtering.
     const int target_yyyymmdd =
           static_cast<int>(trading_date.year())       * 10000
         + static_cast<unsigned>(trading_date.month()) * 100
         + static_cast<unsigned>(trading_date.day());
+
+    const int expiry_filter_yyyymmdd = expiry_filter
+        ? static_cast<int>(expiry_filter->year())       * 10000
+          + static_cast<unsigned>(expiry_filter->month()) * 100
+          + static_cast<unsigned>(expiry_filter->day())
+        : 0;
 
     // Scan the flat trueData directory.
     // Only keep files whose expiry (YYMMDD in filename) >= trading_date —
@@ -208,6 +215,7 @@ load_day(const std::filesystem::path& truedata_dir,
                                   + parse_int_n(yy + 2, 2) * 100
                                   + parse_int_n(yy + 4, 2);
         if (expiry_yyyymmdd < target_yyyymmdd) continue;
+        if (expiry_filter_yyyymmdd != 0 && expiry_yyyymmdd != expiry_filter_yyyymmdd) continue;
 
         files.push_back(fpath);
     }

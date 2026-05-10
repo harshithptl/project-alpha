@@ -40,9 +40,13 @@ struct DayStore {
 // expiry >= trading_date, then parse all matching files in parallel
 // (std::async / GCD thread pool on macOS), extracting only bars for trading_date.
 // Returns a DayStore with a single arena allocation covering all parsed bars.
+//
+// expiry_filter: when set, only load files whose contract expiry == expiry_filter.
+// For 0DTE backtesting pass trading_date — reduces files scanned from ~60K to ~200.
 [[nodiscard]] std::expected<DayStore, Error>
-load_day(const std::filesystem::path& truedata_dir,
-         std::string_view             underlying,
-         std::chrono::year_month_day  trading_date);
+load_day(const std::filesystem::path&              truedata_dir,
+         std::string_view                          underlying,
+         std::chrono::year_month_day               trading_date,
+         std::optional<std::chrono::year_month_day> expiry_filter = std::nullopt);
 
 } // namespace alpha::truedata
