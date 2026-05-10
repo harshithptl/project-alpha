@@ -23,13 +23,15 @@ struct Trade {
         return sum;
     }
 
-    // Total premium collected at entry from short legs (sell_ce + sell_pe).
+    // Net credit received at entry: short-leg premium minus long-leg cost.
+    // This is the actual P&L ceiling and the correct basis for stop-loss sizing.
     [[nodiscard]] float max_premium_collected() const noexcept {
-        float credit = 0;
-        for (const auto& l : legs)
-            if (l.is_short())
-                credit += l.entry_price * static_cast<float>(std::abs(l.qty_lots) * l.lot_size);
-        return credit;
+        float net = 0;
+        for (const auto& l : legs) {
+            const float tv = l.entry_price * static_cast<float>(std::abs(l.qty_lots) * l.lot_size);
+            net += l.is_short() ? tv : -tv;
+        }
+        return net;
     }
 
     // Unrealized P&L given current mark prices for each leg (same order as legs[]).

@@ -50,6 +50,9 @@ private:
     const truedata::DayStore::Series*
     find_series(float strike, truedata::OptionType type) const noexcept {
         if (!chain) return nullptr;
+        // DayStore contains options for ALL active expiries on trading_date.
+        // Binary-search to the first (strike, type) entry, then scan forward
+        // to find the one whose expiry matches trading_date (our 0DTE target).
         auto it = std::lower_bound(chain->series.begin(), chain->series.end(),
             std::pair{strike, type},
             [](const truedata::DayStore::Series& s,
@@ -58,9 +61,13 @@ private:
                 return static_cast<uint8_t>(s.meta.option_type)
                      < static_cast<uint8_t>(key.second);
             });
-        if (it == chain->series.end()) return nullptr;
-        if (it->meta.strike != strike || it->meta.option_type != type) return nullptr;
-        return &*it;
+        while (it != chain->series.end()
+               && it->meta.strike    == strike
+               && it->meta.option_type == type) {
+            if (it->meta.expiry == chain->trading_date) return &*it;
+            ++it;
+        }
+        return nullptr;
     }
 
     static const fetcher::CandleRecord*
