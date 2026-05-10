@@ -65,8 +65,8 @@ BacktestRunner::run(const RunnerConfig& cfg, IStrategy& strategy) {
         float min_unrealized = 0.0f;
 
         BarMerger{ctx}.run([&](const BarEvent& bar) {
-            strategy.on_bar(bar, port, sim);
-
+            // Sample unrealized P&L BEFORE on_bar so the stop-loss bar itself
+            // is included in MAE (on_bar may close the trade on this same bar).
             if (port.has_open_trade()) {
                 const auto& trade = port.current_trade();
                 std::array<float, 4> marks;
@@ -78,6 +78,8 @@ BacktestRunner::run(const RunnerConfig& cfg, IStrategy& strategy) {
                 const float upnl = trade.unrealized_pnl(marks);
                 if (upnl < min_unrealized) min_unrealized = upnl;
             }
+
+            strategy.on_bar(bar, port, sim);
         });
 
         strategy.on_day_end(port, sim);
