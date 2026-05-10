@@ -9,6 +9,10 @@
 #include "truedata/truedata_parser.hpp"
 #include "utils/env_loader.hpp"
 #include "utils/timezone.hpp"
+#include "backtest/engine/backtest_runner.hpp"
+#include "backtest/metrics/metrics_calculator.hpp"
+#include "backtest/output/results_writer.hpp"
+#include "backtest/strategy/iron_butterfly.hpp"
 #include <spdlog/spdlog.h>
 #include <filesystem>
 #include <format>
@@ -537,6 +541,65 @@ static int cmd_spot_history(const alpha::utils::EnvLoader& env,
     return 0;
 }
 
+// ── Backtest subcommand ───────────────────────────────────────────────────────
+
+// Run 0DTE NIFTY iron butterfly backtest over TrueData + spot CSVs.
+//
+// Usage:
+//   backtest <truedata_dir> <spot_dir> <from> <to> <wing_width> <stop_loss_pct>
+//            [slippage_rate=0.005] [output_dir=data/backtest]
+//
+// Example:
+//   backtest data/trueData data/spot 2020-01-02 2026-04-30 200 1.5 0.005 data/backtest_out
+static int cmd_backtest(int argc, char** argv) {
+    // argv[0] = "backtest", argv[1..] = arguments
+    if (argc < 6) {
+        std::cerr
+            << "Usage: backtest <truedata_dir> <spot_dir> <from> <to>"
+               " <wing_width> <stop_loss_pct> [slippage=0.005] [out_dir=data/backtest]\n"
+               "  e.g. backtest data/trueData data/spot 2020-01-02 2026-04-30 200 1.5\n";
+        return 1;
+    }
+
+    namespace fs = std::filesystem;
+
+    const fs::path  truedata_dir{argv[1]};
+    const fs::path  spot_dir{argv[2]};
+    const auto      from_date    = parse_date(argv[3]);
+    const auto      to_date      = parse_date(argv[4]);
+    const int32_t   wing_width   = std::stoi(argv[5]);
+    const float     stop_loss    = std::stof(argv[6]);
+    const float     slippage     = argc >= 8 ? std::stof(argv[7]) : 0.005f;
+    const fs::path  out_dir      = argc >= 9 ? fs::path{argv[8]} : fs::path{"data/backtest"};
+
+    spdlog::info("Backtest: {} → {}  wing={}  sl={:.0f}%  slip={:.1f}%  out={}",
+                 argv[3], argv[4], wing_width,
+                 stop_loss * 100.0f, slippage * 100.0f, out_dir.string());
+
+    alpha::backtest::IronButterflyConfig cfg{
+        .wing_width    = wing_width,
+        .stop_loss_pct = stop_loss,
+    };
+    alpha::backtest::IronButterfly strategy{cfg};
+
+    alpha::backtest::RunnerConfig runner_cfg{
+        .truedata_dir  = truedata_dir,
+        .spot_dir      = spot_dir,
+        .underlying    = "NIFTY",
+        .from_date     = from_date,
+        .to_date       = to_date,
+        .slippage_rate = slippage,
+    };
+
+    alpha::backtest::BacktestRunner runner;
+    const auto records = runner.run(runner_cfg, strategy);
+
+    const auto metrics = alpha::backtest::MetricsCalculator::compute(records);
+    alpha::backtest::ResultsWriter{out_dir}.write(records, metrics);
+
+    return 0;
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 static void print_usage(std::string_view prog) {
@@ -552,7 +615,9 @@ static void print_usage(std::string_view prog) {
            "  load-truedata <dir> <YYYY-MM-DD> [under]  Parse TrueData bars for a date\n"
            "  spot-ltp     <name>                Live last-traded price  (e.g. NIFTY)\n"
            "  spot-ohlc    <name>                Live OHLC + last price\n"
-           "  spot-history <name> <from> <to>    Historical 1-min candles → data/spot/\n\n";
+           "  spot-history <name> <from> <to>    Historical 1-min candles → data/spot/\n"
+           "  backtest <td_dir> <spot_dir> <from> <to> <wing> <sl_pct> [slip=0.005] [out_dir]\n"
+           "                                     Run 0DTE iron butterfly backtest\n\n";
 }
 
 int main(int argc, char** argv) {
@@ -606,6 +671,9 @@ int main(int argc, char** argv) {
         }
         return cmd_spot_history(env, argv[2], argv[3], argv[4]);
     }
+
+    if (subcmd == "backtest")
+        return cmd_backtest(argc - 1, argv + 1);
 
     std::cerr << "Unknown subcommand: " << subcmd << "\n\n";
     print_usage(argv[0]);

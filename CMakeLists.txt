@@ -67,6 +67,16 @@ add_library(alpha-core STATIC
     src/zerodha/spot/spot_fetcher.cpp
     src/utils/sha256.cpp
     src/truedata/truedata_parser.cpp
+    # ── backtest ─────────────────────────────────────────────────────────────
+    src/backtest/data/spot_loader.cpp
+    src/backtest/data/truedata_chain_loader.cpp
+    src/backtest/engine/expiry_calendar.cpp
+    src/backtest/engine/bar_merger.cpp
+    src/backtest/engine/backtest_runner.cpp
+    src/backtest/metrics/tax_calculator.cpp
+    src/backtest/metrics/metrics_calculator.cpp
+    src/backtest/output/results_writer.cpp
+    src/backtest/strategy/iron_butterfly.cpp
 )
 
 target_include_directories(alpha-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)

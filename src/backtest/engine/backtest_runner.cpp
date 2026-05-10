@@ -1,0 +1,118 @@
+#include "backtest_runner.hpp"
+#include "bar_merger.hpp"
+#include "expiry_calendar.hpp"
+#include "lot_size_calendar.hpp"
+#include "../data/truedata_chain_loader.hpp"
+#include <array>
+#include <format>
+#include <spdlog/spdlog.h>
+
+namespace alpha::backtest {
+
+std::vector<TradeRecord>
+BacktestRunner::run(const RunnerConfig& cfg, IStrategy& strategy) {
+    using namespace std::chrono;
+
+    // Load all spot data once up front
+    auto spot_result = SpotLoader::load(cfg.spot_dir, cfg.underlying);
+    if (!spot_result) {
+        spdlog::error("BacktestRunner: SpotLoader failed: {}", spot_result.error().message);
+        return {};
+    }
+    SpotLoader& spot = *spot_result;
+
+    TrueDataChainLoader chain_loader{cfg.truedata_dir, cfg.underlying};
+
+    const auto expiry_days = expiry_days_in_range(cfg.from_date, cfg.to_date);
+    spdlog::info("BacktestRunner: {} expiry days  [{} → {}]",
+                 expiry_days.size(),
+                 std::format("{:%Y-%m-%d}", cfg.from_date),
+                 std::format("{:%Y-%m-%d}", cfg.to_date));
+
+    std::vector<TradeRecord> records;
+    records.reserve(expiry_days.size());
+
+    int skipped = 0;
+
+    for (const auto& expiry : expiry_days) {
+        // Skip days with no spot data (holidays already excluded by expiry_calendar,
+        // but data gaps can still exist)
+        if (!spot.has_date(expiry)) {
+            spdlog::debug("BacktestRunner: no spot data {} — skipping",
+                          std::format("{:%Y-%m-%d}", expiry));
+            ++skipped;
+            continue;
+        }
+
+        auto chain_opt = chain_loader.load_day(expiry);
+        if (!chain_opt) {
+            spdlog::warn("BacktestRunner: chain load failed {}: {}",
+                         std::format("{:%Y-%m-%d}", expiry), chain_opt.error().message);
+            ++skipped;
+            continue;
+        }
+
+        const auto   spot_bars = spot.bars_for(expiry);
+        const int32_t lot_size = nifty_lot_size_on(expiry);
+        DayContext ctx{expiry, lot_size, *chain_opt, spot_bars};
+
+        Portfolio          port;
+        ExecutionSimulator sim{cfg.slippage_rate};
+
+        strategy.on_day_start(ctx);
+
+        // Track worst unrealized P&L seen while a trade was open (MAE)
+        float min_unrealized = 0.0f;
+
+        BarMerger{ctx}.run([&](const BarEvent& bar) {
+            strategy.on_bar(bar, port, sim);
+
+            if (port.has_open_trade()) {
+                const auto& trade = port.current_trade();
+                std::array<float, 4> marks;
+                for (int i = 0; i < 4; ++i) {
+                    const auto* rb = bar.latest_chain_bar(
+                        trade.legs[i].strike, trade.legs[i].type);
+                    marks[i] = rb ? rb->close : trade.legs[i].entry_price;
+                }
+                const float upnl = trade.unrealized_pnl(marks);
+                if (upnl < min_unrealized) min_unrealized = upnl;
+            }
+        });
+
+        strategy.on_day_end(port, sim);
+
+        auto& closed = port.closed_trades();
+        if (closed.empty()) {
+            // Strategy chose not to enter (e.g. no valid chain data all day)
+            TradeRecord rec{};
+            rec.expiry      = expiry;
+            rec.exit_reason = ExitReason::no_entry;
+            records.push_back(rec);
+        } else {
+            for (const auto& trade : closed) {
+                const auto tb = tax_calc_.compute(trade);
+                TradeRecord rec{};
+                rec.expiry                = trade.expiry;
+                rec.atm_strike            = trade.atm_strike;
+                rec.wing_width            = trade.wing_width;
+                rec.lot_size              = trade.lot_size;
+                rec.entry_ts_ms           = trade.entry_ts_ms();
+                rec.exit_ts_ms            = trade.exit_ts_ms();
+                rec.exit_reason           = trade.exit_reason;
+                rec.gross_pnl             = trade.gross_pnl();
+                rec.taxes                 = tb.total();
+                rec.net_pnl               = rec.gross_pnl - rec.taxes;
+                rec.max_adverse_excursion = min_unrealized;
+                rec.max_premium_collected = trade.max_premium_collected();
+                records.push_back(rec);
+            }
+        }
+        port.clear_closed();
+    }
+
+    spdlog::info("BacktestRunner: {} records  {} days skipped", records.size(), skipped);
+    return records;
+}
+
+} // namespace alpha::backtest
