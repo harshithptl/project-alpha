@@ -106,6 +106,14 @@ BacktestRunner::run(const RunnerConfig& cfg, IStrategy& strategy) {
                 rec.max_adverse_excursion = min_unrealized;
                 rec.max_premium_collected = trade.max_premium_collected();
                 records.push_back(rec);
+
+                const char* reason_str = trade.exit_reason == ExitReason::stop_loss
+                    ? "SL" : "EOD";
+                spdlog::info("  {} atm={:.0f} credit={:.0f} gross={:.0f} net={:.0f} mae={:.0f} [{}]",
+                             std::format("{:%Y-%m-%d}", rec.expiry),
+                             rec.atm_strike, rec.max_premium_collected,
+                             rec.gross_pnl, rec.net_pnl,
+                             rec.max_adverse_excursion, reason_str);
             }
         }
         port.clear_closed();

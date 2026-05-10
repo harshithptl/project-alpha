@@ -1,6 +1,7 @@
 #include "iron_butterfly.hpp"
 #include <array>
 #include <cmath>
+#include <spdlog/spdlog.h>
 
 namespace alpha::backtest {
 
@@ -40,7 +41,11 @@ void IronButterfly::try_enter(const BarEvent& bar, Portfolio& port,
     const auto* bc = bar.chain_bar(atm + wing, OT::CE);
     const auto* bp = bar.chain_bar(atm - wing, OT::PE);
 
-    if (!sc || !sp || !bc || !bp) return;  // wait for next bar
+    if (!sc || !sp || !bc || !bp) {
+        spdlog::debug("IronButterfly: no chain bar at ts={} atm={:.0f} (sc={} sp={} bc={} bp={})",
+                      bar.timestamp_ms, atm, sc!=nullptr, sp!=nullptr, bc!=nullptr, bp!=nullptr);
+        return;
+    }
 
     const int32_t ls = lot_size_;
     Trade t;
@@ -55,6 +60,13 @@ void IronButterfly::try_enter(const BarEvent& bar, Portfolio& port,
     t.legs[1] = { atm,        OT::PE, -1, sim.fill_price(sp->close, -1), 0.0f, bar.timestamp_ms, 0, ls };
     t.legs[2] = { atm + wing, OT::CE, +1, sim.fill_price(bc->close, +1), 0.0f, bar.timestamp_ms, 0, ls };
     t.legs[3] = { atm - wing, OT::PE, +1, sim.fill_price(bp->close, +1), 0.0f, bar.timestamp_ms, 0, ls };
+
+    const float net_credit = t.max_premium_collected();
+    spdlog::debug("IronButterfly: ENTER ts={} atm={:.0f} sc={:.2f} sp={:.2f} bc={:.2f} bp={:.2f} net_credit={:.2f}",
+                  bar.timestamp_ms, atm,
+                  t.legs[0].entry_price, t.legs[1].entry_price,
+                  t.legs[2].entry_price, t.legs[3].entry_price,
+                  net_credit);
 
     port.open_trade(std::move(t));
     entered_ = true;
@@ -72,8 +84,13 @@ void IronButterfly::check_stop_loss(const BarEvent& bar, Portfolio& port,
         marks[i] = rb ? rb->close : trade.legs[i].entry_price;
     }
 
-    if (trade.unrealized_pnl(marks) < -cfg_.stop_loss_pct * max_credit)
+    const float upnl = trade.unrealized_pnl(marks);
+    spdlog::debug("IronButterfly: SL check ts={} upnl={:.2f} threshold={:.2f}",
+                  bar.timestamp_ms, upnl, -cfg_.stop_loss_pct * max_credit);
+    if (upnl < -cfg_.stop_loss_pct * max_credit) {
+        spdlog::debug("IronButterfly: STOP_LOSS triggered upnl={:.2f}", upnl);
         close_at(bar, port, sim, ExitReason::stop_loss);
+    }
 }
 
 void IronButterfly::close_at(const BarEvent& bar, Portfolio& port,
@@ -83,12 +100,16 @@ void IronButterfly::close_at(const BarEvent& bar, Portfolio& port,
 
     for (auto& leg : trade.legs) {
         const auto* rb    = bar.latest_chain_bar(leg.strike, leg.type);
+        if (!rb) spdlog::warn("IronButterfly: no LOCF for strike={:.0f} {} at exit — using entry price (P&L understated)",
+                              leg.strike, leg.type == truedata::OptionType::CE ? "CE" : "PE");
         const float quote = rb ? rb->close : leg.entry_price;
-        // Exit direction is opposite entry: short leg → buy back (+qty), long → sell (-qty)
         leg.exit_price = sim.fill_price(quote, -leg.qty_lots);
         leg.exit_ts_ms = bar.timestamp_ms;
     }
 
+    spdlog::debug("IronButterfly: CLOSE reason={} gross_pnl={:.2f}",
+                  reason == ExitReason::eod ? "eod" : "stop_loss",
+                  trade.gross_pnl());
     port.close_current_trade();
 }
 
