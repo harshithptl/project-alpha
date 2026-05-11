@@ -7,9 +7,10 @@ namespace alpha::backtest {
 
 static const char* exit_reason_str(ExitReason r) noexcept {
     switch (r) {
-        case ExitReason::eod:       return "eod";
-        case ExitReason::stop_loss: return "stop_loss";
-        case ExitReason::no_entry:  return "no_entry";
+        case ExitReason::eod:           return "eod";
+        case ExitReason::stop_loss:     return "stop_loss";
+        case ExitReason::no_entry:      return "no_entry";
+        case ExitReason::profit_target: return "profit_target";
     }
     return "unknown";
 }
@@ -53,14 +54,15 @@ void ResultsWriter::write_summary(const BacktestMetrics& metrics, size_t n_recor
     const auto path = out_dir_ / "summary.csv";
     std::ofstream f{path};
     f << "total_expiry_days,total_trades,winning_trades,stop_loss_exits,"
-         "eod_exits,no_entry_days,win_rate,expected_value,total_pnl,"
+         "profit_target_exits,eod_exits,no_entry_days,win_rate,expected_value,total_pnl,"
          "sharpe_ratio,sortino_ratio,max_drawdown,max_drawdown_duration,max_drawdown_days\n";
 
-    f << std::format("{},{},{},{},{},{},{:.4f},{:.2f},{:.2f},{:.4f},{:.4f},{:.2f},{},{}\n",
+    f << std::format("{},{},{},{},{},{},{},{:.4f},{:.2f},{:.2f},{:.4f},{:.4f},{:.2f},{},{}\n",
         n_records,
         metrics.total_trades,
         metrics.winning_trades,
         metrics.stop_loss_exits,
+        metrics.profit_target_exits,
         metrics.eod_exits,
         metrics.no_entry_days,
         metrics.win_rate,
@@ -73,8 +75,12 @@ void ResultsWriter::write_summary(const BacktestMetrics& metrics, size_t n_recor
         metrics.max_drawdown_days);
 
     spdlog::info("ResultsWriter: summary → {}", path.string());
-    spdlog::info("  trades={}  win_rate={:.1f}%  EV={:.0f}  Sharpe={:.2f}  MaxDD={:.0f}  MaxDDDur={} ({} days)",
+    spdlog::info("  trades={}  SL={}  PT={}  EOD={}  win_rate={:.1f}%  EV={:.0f}  "
+                 "Sharpe={:.2f}  MaxDD={:.0f}  MaxDDDur={} ({} days)",
         metrics.total_trades,
+        metrics.stop_loss_exits,
+        metrics.profit_target_exits,
+        metrics.eod_exits,
         metrics.win_rate * 100.0f,
         metrics.expected_value,
         metrics.sharpe_ratio,

@@ -6,7 +6,7 @@
 
 namespace alpha::backtest {
 
-enum class ExitReason : uint8_t { eod, stop_loss, no_entry };
+enum class ExitReason : uint8_t { eod, stop_loss, no_entry, profit_target };
 
 // A 4-leg iron butterfly: [0]=sell_ce, [1]=sell_pe, [2]=buy_ce, [3]=buy_pe
 struct Trade {

@@ -17,9 +17,10 @@ BacktestMetrics MetricsCalculator::compute(const std::vector<TradeRecord>& recor
         m.total_pnl += r.net_pnl;
         pnls.push_back(r.net_pnl);
         dates.push_back(r.expiry);
-        if (r.net_pnl > 0)                           ++m.winning_trades;
-        if (r.exit_reason == ExitReason::stop_loss)  ++m.stop_loss_exits;
-        else if (r.exit_reason == ExitReason::eod)   ++m.eod_exits;
+        if (r.net_pnl > 0)                                   ++m.winning_trades;
+        if      (r.exit_reason == ExitReason::stop_loss)     ++m.stop_loss_exits;
+        else if (r.exit_reason == ExitReason::profit_target) ++m.profit_target_exits;
+        else if (r.exit_reason == ExitReason::eod)           ++m.eod_exits;
     }
 
     const int n = static_cast<int>(pnls.size());

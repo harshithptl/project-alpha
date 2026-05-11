@@ -561,10 +561,13 @@ static int cmd_backtest(int argc, char** argv) {
             << "Usage: backtest <truedata_dir> <spot_dir> <from> <to>"
                " <wing_width> <stop_loss_pct>"
                " [slippage=0.005] [out_dir=data/backtest] [exit_time=14:00]"
-               " [vix_cap=30] [vix_floor=15] [lot_size=0] [delta_target=0.10]\n"
-               "  wing_width=0 uses delta-based placement (delta_target e.g. 0.10 = 10-delta)\n"
-               "  lot_size=0 uses the historical NSE calendar\n"
-               "  e.g. backtest data/trueData data/spot 2020-01-02 2026-04-30 0 1.5\n";
+               " [vix_cap=27] [vix_floor=15] [delta=0.05]"
+               " [profit_target=0] [pe_wing_extra=0] [entry_time=9:30]\n"
+               "  wing_width=0  — delta-based wing placement\n"
+               "  profit_target — 0=off, 0.70=exit at 70% credit collected\n"
+               "  pe_wing_extra — extra points on PE wing (0=symmetric)\n"
+               "  lot size is always taken from the NSE historical calendar\n"
+               "  e.g. backtest data/trueData data/spot 2020-01-02 2026-04-30 0 0.30\n";
         return 1;
     }
 
@@ -590,39 +593,59 @@ static int cmd_backtest(int argc, char** argv) {
         }
     }
 
-    const float   vix_cap           = argc >= 11 ? std::stof(argv[10]) : 30.0f;
+    const float   vix_cap           = argc >= 11 ? std::stof(argv[10]) : 27.0f;
     const float   vix_floor         = argc >= 12 ? std::stof(argv[11]) : 15.0f;
-    const int32_t lot_size_override = argc >= 13 ? std::stoi(argv[12]) : 0;
-    const float   delta_target      = argc >= 14 ? std::stof(argv[13]) : 0.10f;
+    const float   delta_target      = argc >= 13 ? std::stof(argv[12]) : 0.05f;
+    const float   profit_target_pct = argc >= 14 ? std::stof(argv[13]) : 0.0f;
+    const int32_t pe_wing_extra     = argc >= 15 ? std::stoi(argv[14]) : 0;
 
-    spdlog::info("Backtest: {} → {}  wing={}  delta={:.2f}  sl={:.0f}%  slip={:.1f}%  "
-                 "exit={}:{:02d}IST  vix=[{:.1f},{:.1f}]  lot_size={}  out={}",
+    // entry_time as "HH:MM" string, default 9:30 IST
+    int entry_hour = 9, entry_min = 30;
+    if (argc >= 16) {
+        std::string_view en{argv[15]};
+        const auto colon = en.find(':');
+        if (colon != std::string_view::npos) {
+            std::from_chars(en.data(),             en.data() + colon,      entry_hour);
+            std::from_chars(en.data() + colon + 1, en.data() + en.size(), entry_min);
+        }
+    }
+
+    spdlog::info("Backtest: {} → {}  wing={}  delta={:.2f}  sl={:.0f}%  pt={:.0f}%  "
+                 "pe_extra={}  slip={:.1f}%  "
+                 "entry={}:{:02d}IST  exit={}:{:02d}IST  vix=[{:.1f},{:.1f}]  lot_size=calendar  out={}",
                  argv[3], argv[4], wing_width == 0 ? "delta" : std::to_string(wing_width),
                  delta_target,
-                 stop_loss * 100.0f, slippage * 100.0f,
-                 exit_hour, exit_min, vix_floor, vix_cap,
-                 lot_size_override > 0 ? std::to_string(lot_size_override) : "calendar",
+                 stop_loss * 100.0f,
+                 profit_target_pct * 100.0f,
+                 pe_wing_extra,
+                 slippage * 100.0f,
+                 entry_hour, entry_min,
+                 exit_hour, exit_min,
+                 vix_floor, vix_cap,
                  out_dir.string());
 
     alpha::backtest::IronButterflyConfig cfg{
-        .wing_width    = wing_width,
-        .delta_target  = delta_target,
-        .stop_loss_pct = stop_loss,
-        .vix_floor     = vix_floor,
-        .vix_abs_cap   = vix_cap,
-        .exit_hour     = exit_hour,
-        .exit_min      = exit_min,
+        .wing_width        = wing_width,
+        .delta_target      = delta_target,
+        .stop_loss_pct     = stop_loss,
+        .profit_target_pct = profit_target_pct,
+        .vix_floor         = vix_floor,
+        .vix_abs_cap       = vix_cap,
+        .pe_wing_extra     = pe_wing_extra,
+        .entry_hour        = entry_hour,
+        .entry_min         = entry_min,
+        .exit_hour         = exit_hour,
+        .exit_min          = exit_min,
     };
     alpha::backtest::IronButterfly strategy{cfg};
 
     alpha::backtest::RunnerConfig runner_cfg{
-        .truedata_dir       = truedata_dir,
-        .spot_dir           = spot_dir,
-        .underlying         = "NIFTY",
-        .from_date          = from_date,
-        .to_date            = to_date,
-        .slippage_rate      = slippage,
-        .lot_size_override  = lot_size_override,
+        .truedata_dir  = truedata_dir,
+        .spot_dir      = spot_dir,
+        .underlying    = "NIFTY",
+        .from_date     = from_date,
+        .to_date       = to_date,
+        .slippage_rate = slippage,
     };
 
     alpha::backtest::BacktestRunner runner;

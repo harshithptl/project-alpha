@@ -16,6 +16,7 @@ struct DayContext {
     std::span<const fetcher::CandleRecord> spot_bars;
     float                                  vix_open{0.0f};      // VIX at session open
     float                                  vix_pct80_20d{0.0f}; // 80th pct of prev 20 days
+    float                                  iv_rank{0.0f};       // 252-day IV rank (0–100)
 };
 
 // Emitted once per spot bar. Provides the current spot price and a zero-copy

@@ -120,6 +120,7 @@ void IronButterfly::on_day_start(const DayContext& ctx) {
                       std::format("{:%Y-%m-%d}", ctx.date),
                       ctx.vix_open, cfg_.vix_floor, cfg_.vix_abs_cap);
     }
+
 }
 
 void IronButterfly::on_bar(const BarEvent& bar, Portfolio& port,
@@ -129,11 +130,13 @@ void IronButterfly::on_bar(const BarEvent& bar, Portfolio& port,
     last_bar_ = bar;
 
     if (port.has_open_trade()) {
-        // Force-close at exit time (before stop-loss check — stop-loss should have
-        // already fired if breached earlier in the session)
         if (bar.timestamp_ms >= exit_ts_ms_) {
             close_at(bar, port, sim, ExitReason::eod);
             return;
+        }
+        if (cfg_.profit_target_pct > 0.0f) {
+            check_profit_target(bar, port, sim);
+            if (!port.has_open_trade()) return;
         }
         check_stop_loss(bar, port, sim);
     } else if (!entered_ && bar.timestamp_ms >= entry_ts_ms_) {
@@ -160,10 +163,12 @@ void IronButterfly::try_enter(const BarEvent& bar, Portfolio& port,
         wing = delta_wing_offset(spot, vix_open_, std::max(0.25f, hours_left), cfg_.delta_target);
     }
 
-    const auto* sc = bar.chain_bar(atm,        OT::CE);
-    const auto* sp = bar.chain_bar(atm,        OT::PE);
-    const auto* bc = bar.chain_bar(atm + wing, OT::CE);
-    const auto* bp = bar.chain_bar(atm - wing, OT::PE);
+    const float pe_wing = wing + static_cast<float>(cfg_.pe_wing_extra);
+
+    const auto* sc = bar.chain_bar(atm,         OT::CE);
+    const auto* sp = bar.chain_bar(atm,         OT::PE);
+    const auto* bc = bar.chain_bar(atm + wing,  OT::CE);
+    const auto* bp = bar.chain_bar(atm - pe_wing, OT::PE);
 
     if (!sc || !sp || !bc || !bp) {
         spdlog::debug("IronButterfly: no chain bar at ts={} atm={:.0f} (sc={} sp={} bc={} bp={})",
@@ -175,15 +180,15 @@ void IronButterfly::try_enter(const BarEvent& bar, Portfolio& port,
     Trade t;
     t.expiry      = date_;
     t.atm_strike  = atm;
-    t.wing_width  = static_cast<int32_t>(wing);  // actual realized offset (delta-based or fixed)
+    t.wing_width  = static_cast<int32_t>(wing);  // CE-side offset; PE = wing + pe_wing_extra
     t.lot_size    = ls;
     t.exit_reason = ExitReason::eod;
 
     // [0] sell ATM CE, [1] sell ATM PE, [2] buy wing CE, [3] buy wing PE
-    t.legs[0] = { atm,        OT::CE, -1, sim.fill_price(sc->close, -1), 0.0f, bar.timestamp_ms, 0, ls };
-    t.legs[1] = { atm,        OT::PE, -1, sim.fill_price(sp->close, -1), 0.0f, bar.timestamp_ms, 0, ls };
-    t.legs[2] = { atm + wing, OT::CE, +1, sim.fill_price(bc->close, +1), 0.0f, bar.timestamp_ms, 0, ls };
-    t.legs[3] = { atm - wing, OT::PE, +1, sim.fill_price(bp->close, +1), 0.0f, bar.timestamp_ms, 0, ls };
+    t.legs[0] = { atm,          OT::CE, -1, sim.fill_price(sc->close, -1), 0.0f, bar.timestamp_ms, 0, ls };
+    t.legs[1] = { atm,          OT::PE, -1, sim.fill_price(sp->close, -1), 0.0f, bar.timestamp_ms, 0, ls };
+    t.legs[2] = { atm + wing,   OT::CE, +1, sim.fill_price(bc->close, +1), 0.0f, bar.timestamp_ms, 0, ls };
+    t.legs[3] = { atm - pe_wing, OT::PE, +1, sim.fill_price(bp->close, +1), 0.0f, bar.timestamp_ms, 0, ls };
 
     const float net_credit = t.max_premium_collected();
     const float sigma      = vix_open_ / 100.0f;
@@ -203,6 +208,28 @@ void IronButterfly::try_enter(const BarEvent& bar, Portfolio& port,
 
     port.open_trade(std::move(t));
     entered_ = true;
+}
+
+void IronButterfly::check_profit_target(const BarEvent& bar, Portfolio& port,
+                                        const ExecutionSimulator& sim) {
+    const auto& trade      = port.current_trade();
+    const float max_credit = trade.max_premium_collected();
+    if (max_credit <= 0.0f) return;
+
+    std::array<float, 4> marks;
+    for (int i = 0; i < 4; ++i) {
+        const auto* rb = bar.latest_chain_bar(trade.legs[i].strike, trade.legs[i].type);
+        marks[i] = rb ? rb->close : trade.legs[i].entry_price;
+    }
+
+    const float upnl   = trade.unrealized_pnl(marks);
+    const float target = cfg_.profit_target_pct * max_credit;
+    spdlog::debug("IronButterfly: PT check ts={} upnl={:.2f} target={:.2f}",
+                  bar.timestamp_ms, upnl, target);
+    if (upnl >= target) {
+        spdlog::debug("IronButterfly: PROFIT_TARGET hit upnl={:.2f}", upnl);
+        close_at(bar, port, sim, ExitReason::profit_target);
+    }
 }
 
 void IronButterfly::check_stop_loss(const BarEvent& bar, Portfolio& port,

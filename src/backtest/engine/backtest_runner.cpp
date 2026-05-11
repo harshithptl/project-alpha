@@ -63,12 +63,11 @@ BacktestRunner::run(const RunnerConfig& cfg, IStrategy& strategy) {
         }
 
         const auto   spot_bars = spot.bars_for(expiry);
-        const int32_t lot_size = cfg.lot_size_override > 0
-                                 ? cfg.lot_size_override
-                                 : nifty_lot_size_on(expiry);
+        const int32_t lot_size = nifty_lot_size_on(expiry);
         DayContext ctx{expiry, lot_size, *chain_opt, spot_bars,
-                       vix ? vix->daily_open(expiry)  : 0.0f,
-                       vix ? vix->pct80_20d(expiry)   : 0.0f};
+                       vix ? vix->daily_open(expiry)   : 0.0f,
+                       vix ? vix->pct80_20d(expiry)    : 0.0f,
+                       vix ? vix->iv_rank_252d(expiry) : 0.0f};
 
         Portfolio          port;
         ExecutionSimulator sim{cfg.slippage_rate};
@@ -128,8 +127,9 @@ BacktestRunner::run(const RunnerConfig& cfg, IStrategy& strategy) {
                 rec.net_delta_entry       = trade.net_delta_entry;
                 records.push_back(rec);
 
-                const char* reason_str = trade.exit_reason == ExitReason::stop_loss
-                    ? "SL" : "EOD";
+                const char* reason_str =
+                    trade.exit_reason == ExitReason::stop_loss     ? "SL"  :
+                    trade.exit_reason == ExitReason::profit_target ? "PT"  : "EOD";
                 spdlog::info("  {} atm={:.0f} credit={:.0f} gross={:.0f} net={:.0f} mae={:.0f} [{}]",
                              std::format("{:%Y-%m-%d}", rec.expiry),
                              rec.atm_strike, rec.max_premium_collected,

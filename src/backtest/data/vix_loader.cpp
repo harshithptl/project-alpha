@@ -2,6 +2,7 @@
 #include "../../utils/timezone.hpp"
 #include <algorithm>
 #include <charconv>
+#include <limits>
 #include <chrono>
 #include <fstream>
 #include <spdlog/spdlog.h>
@@ -117,6 +118,31 @@ VixLoader::load(const std::filesystem::path& spot_dir) {
         loader.pct80_20d_[sorted_keys[i]] = window[idx];
     }
 
+    // Build iv_rank_252d: (current − min_252d) / (max_252d − min_252d) × 100.
+    // Window is strictly the preceding min(252, i) trading days — no lookahead.
+    for (size_t i = 0; i < sorted_keys.size(); ++i) {
+        const size_t window_start = i >= 252 ? i - 252 : 0;
+        const size_t window_size  = i - window_start;
+
+        if (window_size < 20) {
+            loader.iv_rank_252d_[sorted_keys[i]] = 0.0f;
+            continue;
+        }
+
+        float min_v = std::numeric_limits<float>::max();
+        float max_v = std::numeric_limits<float>::lowest();
+        for (size_t j = window_start; j < i; ++j) {
+            const float v = loader.daily_open_.at(sorted_keys[j]);
+            if (v < min_v) min_v = v;
+            if (v > max_v) max_v = v;
+        }
+
+        const float cur = loader.daily_open_.at(sorted_keys[i]);
+        loader.iv_rank_252d_[sorted_keys[i]] = (max_v > min_v)
+            ? std::clamp((cur - min_v) / (max_v - min_v) * 100.0f, 0.0f, 100.0f)
+            : 50.0f;
+    }
+
     spdlog::info("VixLoader: {} files, {} bars across {} trading days",
                  files_loaded, bars_total, loader.daily_open_.size());
     return loader;
@@ -130,6 +156,11 @@ float VixLoader::daily_open(year_month_day date) const noexcept {
 float VixLoader::pct80_20d(year_month_day date) const noexcept {
     auto it = pct80_20d_.find(date_key(date));
     return it != pct80_20d_.end() ? it->second : 0.0f;
+}
+
+float VixLoader::iv_rank_252d(year_month_day date) const noexcept {
+    auto it = iv_rank_252d_.find(date_key(date));
+    return it != iv_rank_252d_.end() ? it->second : 0.0f;
 }
 
 bool VixLoader::has_date(year_month_day date) const noexcept {

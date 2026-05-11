@@ -8,21 +8,30 @@ struct IronButterflyConfig {
     // Wing placement: 0 = delta-based (recommended), >0 = fixed points override
     int32_t wing_width{0};
     // Target delta for OTM wing strikes when wing_width == 0.
-    // 0.10 = 10-delta ≈ 1.28σ expected move. Lower = wider wings.
-    float   delta_target{0.10f};
+    // 0.05 = 5-delta ≈ 1.65σ expected move. Lower = wider wings.
+    float   delta_target{0.05f};
 
-    float   stop_loss_pct;       // e.g. 1.5 = exit when loss > 150% of initial credit
+    // Total Premium Stop: exit when Σ(mark) > Σ(entry) × (1 + stop_loss_pct).
+    float   stop_loss_pct{0.30f};
+
+    // Profit target: exit when unrealized P&L ≥ profit_target_pct × max_credit.
+    // 0 = disabled.  0.70 = take profit at 70% of credit collected.
+    float   profit_target_pct{0.0f};
+
     int32_t strike_step{50};     // NIFTY option strike spacing
 
     // VIX filter — trade only when vix_floor ≤ VIX < vix_abs_cap
     // Set vix_abs_cap = 0 to disable the filter entirely.
     float   vix_floor{15.0f};
-    float   vix_abs_cap{30.0f};
+    float   vix_abs_cap{27.0f};
+
+    // Asymmetric PE wing: buy puts this many points further OTM than the CE wing.
+    // 0 = symmetric iron butterfly.  50 = tilt toward put skew.
+    int32_t pe_wing_extra{0};
 
     // Entry/exit timing (IST wall-clock)
     int     entry_hour{9};   int entry_min{30};
     int     exit_hour{14};   int exit_min{0};
-
 };
 
 // 0DTE NIFTY iron butterfly.
@@ -40,6 +49,7 @@ public:
 
 private:
     void try_enter(const BarEvent& bar, Portfolio& port, const ExecutionSimulator& sim);
+    void check_profit_target(const BarEvent& bar, Portfolio& port, const ExecutionSimulator& sim);
     void check_stop_loss(const BarEvent& bar, Portfolio& port, const ExecutionSimulator& sim);
     void close_at(const BarEvent& bar, Portfolio& port, const ExecutionSimulator& sim,
                   ExitReason reason);
