@@ -14,6 +14,8 @@ struct DayContext {
     int32_t                                lot_size;
     const truedata::DayStore&              chain;
     std::span<const fetcher::CandleRecord> spot_bars;
+    float                                  vix_open{0.0f};      // VIX at session open
+    float                                  vix_pct80_20d{0.0f}; // 80th pct of prev 20 days
 };
 
 // Emitted once per spot bar. Provides the current spot price and a zero-copy

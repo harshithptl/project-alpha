@@ -1,10 +1,9 @@
 #pragma once
-#include "../data/spot_loader.hpp"
 #include "../metrics/tax_calculator.hpp"
 #include "../metrics/trade_record.hpp"
-#include "../position/portfolio.hpp"
 #include "../strategy/i_strategy.hpp"
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -18,6 +17,7 @@ struct RunnerConfig {
     std::chrono::year_month_day from_date;
     std::chrono::year_month_day to_date;
     float                       slippage_rate{0.005f};
+    int32_t                     lot_size_override{0};  // 0 = use historical calendar
 };
 
 // Orchestrates the full backtest loop over all expiry days in [from_date, to_date].

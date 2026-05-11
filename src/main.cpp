@@ -14,6 +14,7 @@
 #include "backtest/output/results_writer.hpp"
 #include "backtest/strategy/iron_butterfly.hpp"
 #include <spdlog/spdlog.h>
+#include <charconv>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -547,17 +548,23 @@ static int cmd_spot_history(const alpha::utils::EnvLoader& env,
 //
 // Usage:
 //   backtest <truedata_dir> <spot_dir> <from> <to> <wing_width> <stop_loss_pct>
-//            [slippage_rate=0.005] [output_dir=data/backtest]
+//            [slippage=0.005] [out_dir=data/backtest] [exit_time=14:00]
+//            [vix_cap=30] [vix_floor=15]
+//   Set vix_cap=0 to disable the VIX filter entirely.
 //
 // Example:
-//   backtest data/trueData data/spot 2020-01-02 2026-04-30 200 1.5 0.005 data/backtest_out
+//   backtest data/trueData data/spot 2020-01-02 2026-04-30 200 1.5
+//   backtest data/trueData data/spot 2020-01-02 2026-04-30 200 1.5 0.005 data/out 14:00 30 15 75
 static int cmd_backtest(int argc, char** argv) {
-    // argv[0] = "backtest", argv[1..] = arguments
-    if (argc < 6) {
+    if (argc < 7) {
         std::cerr
             << "Usage: backtest <truedata_dir> <spot_dir> <from> <to>"
-               " <wing_width> <stop_loss_pct> [slippage=0.005] [out_dir=data/backtest]\n"
-               "  e.g. backtest data/trueData data/spot 2020-01-02 2026-04-30 200 1.5\n";
+               " <wing_width> <stop_loss_pct>"
+               " [slippage=0.005] [out_dir=data/backtest] [exit_time=14:00]"
+               " [vix_cap=30] [vix_floor=15] [lot_size=0] [delta_target=0.10]\n"
+               "  wing_width=0 uses delta-based placement (delta_target e.g. 0.10 = 10-delta)\n"
+               "  lot_size=0 uses the historical NSE calendar\n"
+               "  e.g. backtest data/trueData data/spot 2020-01-02 2026-04-30 0 1.5\n";
         return 1;
     }
 
@@ -572,23 +579,50 @@ static int cmd_backtest(int argc, char** argv) {
     const float     slippage     = argc >= 8 ? std::stof(argv[7]) : 0.005f;
     const fs::path  out_dir      = argc >= 9 ? fs::path{argv[8]} : fs::path{"data/backtest"};
 
-    spdlog::info("Backtest: {} → {}  wing={}  sl={:.0f}%  slip={:.1f}%  out={}",
-                 argv[3], argv[4], wing_width,
-                 stop_loss * 100.0f, slippage * 100.0f, out_dir.string());
+    // exit_time as "HH:MM" string, default 14:00 IST
+    int exit_hour = 14, exit_min = 0;
+    if (argc >= 10) {
+        std::string_view et{argv[9]};
+        const auto colon = et.find(':');
+        if (colon != std::string_view::npos) {
+            std::from_chars(et.data(),             et.data() + colon,      exit_hour);
+            std::from_chars(et.data() + colon + 1, et.data() + et.size(), exit_min);
+        }
+    }
+
+    const float   vix_cap           = argc >= 11 ? std::stof(argv[10]) : 30.0f;
+    const float   vix_floor         = argc >= 12 ? std::stof(argv[11]) : 15.0f;
+    const int32_t lot_size_override = argc >= 13 ? std::stoi(argv[12]) : 0;
+    const float   delta_target      = argc >= 14 ? std::stof(argv[13]) : 0.10f;
+
+    spdlog::info("Backtest: {} → {}  wing={}  delta={:.2f}  sl={:.0f}%  slip={:.1f}%  "
+                 "exit={}:{:02d}IST  vix=[{:.1f},{:.1f}]  lot_size={}  out={}",
+                 argv[3], argv[4], wing_width == 0 ? "delta" : std::to_string(wing_width),
+                 delta_target,
+                 stop_loss * 100.0f, slippage * 100.0f,
+                 exit_hour, exit_min, vix_floor, vix_cap,
+                 lot_size_override > 0 ? std::to_string(lot_size_override) : "calendar",
+                 out_dir.string());
 
     alpha::backtest::IronButterflyConfig cfg{
         .wing_width    = wing_width,
+        .delta_target  = delta_target,
         .stop_loss_pct = stop_loss,
+        .vix_floor     = vix_floor,
+        .vix_abs_cap   = vix_cap,
+        .exit_hour     = exit_hour,
+        .exit_min      = exit_min,
     };
     alpha::backtest::IronButterfly strategy{cfg};
 
     alpha::backtest::RunnerConfig runner_cfg{
-        .truedata_dir  = truedata_dir,
-        .spot_dir      = spot_dir,
-        .underlying    = "NIFTY",
-        .from_date     = from_date,
-        .to_date       = to_date,
-        .slippage_rate = slippage,
+        .truedata_dir       = truedata_dir,
+        .spot_dir           = spot_dir,
+        .underlying         = "NIFTY",
+        .from_date          = from_date,
+        .to_date            = to_date,
+        .slippage_rate      = slippage,
+        .lot_size_override  = lot_size_override,
     };
 
     alpha::backtest::BacktestRunner runner;

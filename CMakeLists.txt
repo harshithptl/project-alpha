@@ -70,6 +70,7 @@ add_library(alpha-core STATIC
     # ── backtest ─────────────────────────────────────────────────────────────
     src/backtest/data/spot_loader.cpp
     src/backtest/data/truedata_chain_loader.cpp
+    src/backtest/data/vix_loader.cpp
     src/backtest/engine/expiry_calendar.cpp
     src/backtest/engine/bar_merger.cpp
     src/backtest/engine/backtest_runner.cpp

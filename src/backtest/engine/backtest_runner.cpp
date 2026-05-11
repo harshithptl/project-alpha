@@ -2,7 +2,9 @@
 #include "bar_merger.hpp"
 #include "expiry_calendar.hpp"
 #include "lot_size_calendar.hpp"
+#include "../data/spot_loader.hpp"
 #include "../data/truedata_chain_loader.hpp"
+#include "../data/vix_loader.hpp"
 #include <array>
 #include <format>
 #include <spdlog/spdlog.h>
@@ -20,6 +22,14 @@ BacktestRunner::run(const RunnerConfig& cfg, IStrategy& strategy) {
         return {};
     }
     SpotLoader& spot = *spot_result;
+
+    // Load VIX data — optional; if absent, VIX filter is bypassed
+    std::optional<VixLoader> vix;
+    if (auto vix_result = VixLoader::load(cfg.spot_dir); vix_result)
+        vix = std::move(*vix_result);
+    else
+        spdlog::warn("BacktestRunner: VIX data not loaded ({}), VIX filter disabled",
+                     vix_result.error().message);
 
     TrueDataChainLoader chain_loader{cfg.truedata_dir, cfg.underlying};
 
@@ -53,8 +63,12 @@ BacktestRunner::run(const RunnerConfig& cfg, IStrategy& strategy) {
         }
 
         const auto   spot_bars = spot.bars_for(expiry);
-        const int32_t lot_size = nifty_lot_size_on(expiry);
-        DayContext ctx{expiry, lot_size, *chain_opt, spot_bars};
+        const int32_t lot_size = cfg.lot_size_override > 0
+                                 ? cfg.lot_size_override
+                                 : nifty_lot_size_on(expiry);
+        DayContext ctx{expiry, lot_size, *chain_opt, spot_bars,
+                       vix ? vix->daily_open(expiry)  : 0.0f,
+                       vix ? vix->pct80_20d(expiry)   : 0.0f};
 
         Portfolio          port;
         ExecutionSimulator sim{cfg.slippage_rate};
@@ -84,12 +98,15 @@ BacktestRunner::run(const RunnerConfig& cfg, IStrategy& strategy) {
 
         strategy.on_day_end(port, sim);
 
+        const float day_vix = ctx.vix_open;
+
         auto& closed = port.closed_trades();
         if (closed.empty()) {
-            // Strategy chose not to enter (e.g. no valid chain data all day)
+            // Strategy chose not to enter (e.g. VIX filter, no valid chain data)
             TradeRecord rec{};
             rec.expiry      = expiry;
             rec.exit_reason = ExitReason::no_entry;
+            rec.vix_open    = day_vix;
             records.push_back(rec);
         } else {
             for (const auto& trade : closed) {
@@ -107,6 +124,8 @@ BacktestRunner::run(const RunnerConfig& cfg, IStrategy& strategy) {
                 rec.net_pnl               = rec.gross_pnl - rec.taxes;
                 rec.max_adverse_excursion = min_unrealized;
                 rec.max_premium_collected = trade.max_premium_collected();
+                rec.vix_open              = day_vix;
+                rec.net_delta_entry       = trade.net_delta_entry;
                 records.push_back(rec);
 
                 const char* reason_str = trade.exit_reason == ExitReason::stop_loss

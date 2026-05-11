@@ -16,6 +16,7 @@ struct Trade {
     int32_t                     lot_size;
     std::array<Leg, 4>          legs;
     ExitReason                  exit_reason{ExitReason::eod};
+    float                       net_delta_entry{0.0f};  // BSM net delta at entry (per underlying unit)
 
     [[nodiscard]] float gross_pnl() const noexcept {
         float sum = 0;

@@ -26,10 +26,10 @@ void ResultsWriter::write_trades(const std::vector<TradeRecord>& records) const 
     const auto path = out_dir_ / "trades.csv";
     std::ofstream f{path};
     f << "expiry,atm_strike,wing_width,lot_size,entry_ts_ms,exit_ts_ms,"
-         "exit_reason,gross_pnl,taxes,net_pnl,mae,max_premium\n";
+         "exit_reason,gross_pnl,taxes,net_pnl,mae,max_premium,vix_open,net_delta_entry\n";
 
     for (const auto& r : records) {
-        f << std::format("{:%Y-%m-%d},{:.0f},{},{},{},{},{},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}\n",
+        f << std::format("{:%Y-%m-%d},{:.0f},{},{},{},{},{},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:+.4f}\n",
             r.expiry,
             r.atm_strike,
             r.wing_width,
@@ -41,7 +41,9 @@ void ResultsWriter::write_trades(const std::vector<TradeRecord>& records) const 
             r.taxes,
             r.net_pnl,
             r.max_adverse_excursion,
-            r.max_premium_collected);
+            r.max_premium_collected,
+            r.vix_open,
+            r.net_delta_entry);
     }
 
     spdlog::info("ResultsWriter: {} records → {}", records.size(), path.string());
@@ -52,9 +54,9 @@ void ResultsWriter::write_summary(const BacktestMetrics& metrics, size_t n_recor
     std::ofstream f{path};
     f << "total_expiry_days,total_trades,winning_trades,stop_loss_exits,"
          "eod_exits,no_entry_days,win_rate,expected_value,total_pnl,"
-         "sharpe_ratio,sortino_ratio,max_drawdown\n";
+         "sharpe_ratio,sortino_ratio,max_drawdown,max_drawdown_duration,max_drawdown_days\n";
 
-    f << std::format("{},{},{},{},{},{},{:.4f},{:.2f},{:.2f},{:.4f},{:.4f},{:.2f}\n",
+    f << std::format("{},{},{},{},{},{},{:.4f},{:.2f},{:.2f},{:.4f},{:.4f},{:.2f},{},{}\n",
         n_records,
         metrics.total_trades,
         metrics.winning_trades,
@@ -66,15 +68,19 @@ void ResultsWriter::write_summary(const BacktestMetrics& metrics, size_t n_recor
         metrics.total_pnl,
         metrics.sharpe_ratio,
         metrics.sortino_ratio,
-        metrics.max_drawdown);
+        metrics.max_drawdown,
+        metrics.max_drawdown_duration,
+        metrics.max_drawdown_days);
 
     spdlog::info("ResultsWriter: summary → {}", path.string());
-    spdlog::info("  trades={}  win_rate={:.1f}%  EV={:.0f}  Sharpe={:.2f}  MaxDD={:.0f}",
+    spdlog::info("  trades={}  win_rate={:.1f}%  EV={:.0f}  Sharpe={:.2f}  MaxDD={:.0f}  MaxDDDur={} ({} days)",
         metrics.total_trades,
         metrics.win_rate * 100.0f,
         metrics.expected_value,
         metrics.sharpe_ratio,
-        metrics.max_drawdown);
+        metrics.max_drawdown,
+        metrics.max_drawdown_duration,
+        metrics.max_drawdown_days);
 }
 
 } // namespace alpha::backtest

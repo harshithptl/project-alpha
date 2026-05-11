@@ -5,9 +5,24 @@
 namespace alpha::backtest {
 
 struct IronButterflyConfig {
-    int32_t wing_width;          // distance from ATM to wing strikes (e.g. 200 = ±200 pts)
+    // Wing placement: 0 = delta-based (recommended), >0 = fixed points override
+    int32_t wing_width{0};
+    // Target delta for OTM wing strikes when wing_width == 0.
+    // 0.10 = 10-delta ≈ 1.28σ expected move. Lower = wider wings.
+    float   delta_target{0.10f};
+
     float   stop_loss_pct;       // e.g. 1.5 = exit when loss > 150% of initial credit
     int32_t strike_step{50};     // NIFTY option strike spacing
+
+    // VIX filter — trade only when vix_floor ≤ VIX < vix_abs_cap
+    // Set vix_abs_cap = 0 to disable the filter entirely.
+    float   vix_floor{15.0f};
+    float   vix_abs_cap{30.0f};
+
+    // Entry/exit timing (IST wall-clock)
+    int     entry_hour{9};   int entry_min{30};
+    int     exit_hour{14};   int exit_min{0};
+
 };
 
 // 0DTE NIFTY iron butterfly.
@@ -32,8 +47,13 @@ private:
     IronButterflyConfig              cfg_;
     std::chrono::year_month_day      date_{};
     int32_t                          lot_size_{0};
+    float                            vix_open_{0.0f};
     std::optional<BarEvent>          last_bar_;
     bool                             entered_{false};
+    bool                             skip_day_{false};
+    int64_t                          entry_ts_ms_{0};
+    int64_t                          exit_ts_ms_{0};
+    int64_t                          expiry_ts_ms_{0};  // 15:30 IST — for hours_left calc
 };
 
 } // namespace alpha::backtest

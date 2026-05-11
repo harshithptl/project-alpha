@@ -2,7 +2,6 @@
 #include "../position/trade.hpp"
 #include <chrono>
 #include <cstdint>
-#include <string>
 
 namespace alpha::backtest {
 
@@ -20,6 +19,8 @@ struct TradeRecord {
     float                       net_pnl;
     float                       max_adverse_excursion;  // worst intraday drawdown on this trade
     float                       max_premium_collected;
+    float                       vix_open{0.0f};         // India VIX at session open that day
+    float                       net_delta_entry{0.0f};  // BSM net delta at entry (per underlying unit)
 };
 
 } // namespace alpha::backtest

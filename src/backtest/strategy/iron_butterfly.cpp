@@ -1,27 +1,143 @@
 #include "iron_butterfly.hpp"
+#include "../../utils/timezone.hpp"
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <format>
 #include <spdlog/spdlog.h>
+
+namespace {
+
+constexpr float kTradingHoursPerYear = 6.5f * 252.0f;  // 1638h
+
+// Standard normal CDF via complementary error function.
+[[nodiscard]] float norm_cdf(float x) noexcept {
+    return static_cast<float>(0.5 * std::erfc(-static_cast<double>(x) * 0.7071067811865476));
+}
+
+
+// Inverse normal CDF (probit) — Acklam rational approximation.
+// Accurate to |ε| < 1.15e-9 across the full range. No platform dependencies.
+[[nodiscard]] float probit(float p) noexcept {
+    // Coefficients from Peter J. Acklam, 2002.
+    static constexpr double a[] = {
+        -3.969683028665376e+01,  2.209460984245205e+02,
+        -2.759285104469687e+02,  1.383577518672690e+02,
+        -3.066479806614716e+01,  2.506628277459239e+00 };
+    static constexpr double b[] = {
+        -5.447609879822406e+01,  1.615858368580409e+02,
+        -1.556989798598866e+02,  6.680131188771972e+01,
+        -1.328068155288572e+01 };
+    static constexpr double c[] = {
+        -7.784894002430293e-03, -3.223964580411365e-01,
+        -2.400758277161838e+00, -2.549732539343734e+00,
+         4.374664141464968e+00,  2.938163982698783e+00 };
+    static constexpr double d[] = {
+         7.784695709041462e-03,  3.224671290700398e-01,
+         2.445134137142996e+00,  3.754408661907416e+00 };
+
+    const double pp = static_cast<double>(p);
+    double x;
+    if (pp < 0.02425) {
+        const double q = std::sqrt(-2.0 * std::log(pp));
+        x = (((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5])
+          / ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1.0);
+    } else if (pp <= 0.97575) {
+        const double q = pp - 0.5, r = q * q;
+        x = (((((a[0]*r+a[1])*r+a[2])*r+a[3])*r+a[4])*r+a[5])*q
+          / (((((b[0]*r+b[1])*r+b[2])*r+b[3])*r+b[4])*r+1.0);
+    } else {
+        const double q = std::sqrt(-2.0 * std::log(1.0 - pp));
+        x = -(((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5])
+           / ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1.0);
+    }
+    return static_cast<float>(x);
+}
+
+// Compute wing offset using Black-Scholes lognormal expected move.
+//   spot       = current index level
+//   vix_pct    = India VIX (e.g. 18.0 = 18% annualised vol)
+//   hours_left = hours from entry bar to 15:30 IST expiry
+//   delta_tgt  = target delta for OTM wing (0.10 = 10-delta)
+//
+// For a lognormal model the OTM strike at delta_tgt satisfies:
+//   K ≈ S × exp(z × σ × √T),  offset ≈ S × z × σ × √T  (small-z approx)
+// where z = Φ⁻¹(1 − delta_tgt).
+// Snapped to nearest 50-pt strike step, minimum 50.
+[[nodiscard]] float delta_wing_offset(float spot, float vix_pct,
+                                      float hours_left, float delta_tgt) noexcept {
+    constexpr float kStrikeStep = 50.0f;
+
+    const float sigma = vix_pct / 100.0f;
+    const float T     = hours_left / kTradingHoursPerYear;
+    const float z     = probit(1.0f - delta_tgt);
+    const float raw   = spot * sigma * std::sqrt(T) * z;
+
+    return std::max(kStrikeStep, std::round(raw / kStrikeStep) * kStrikeStep);
+}
+
+} // anonymous namespace
 
 namespace alpha::backtest {
 
 using OT = truedata::OptionType;
 
 void IronButterfly::on_day_start(const DayContext& ctx) {
+    using namespace std::chrono;
     date_     = ctx.date;
     lot_size_ = ctx.lot_size;
     last_bar_.reset();
     entered_  = false;
+    skip_day_ = false;
+
+    // Compute UTC timestamps for entry/exit gates from IST wall-clock config
+    auto ist_midnight_utc = sys_seconds{sys_days{ctx.date}} - tz::kISTOffset;
+    const int64_t day_base_ms = duration_cast<milliseconds>(
+        ist_midnight_utc.time_since_epoch()).count();
+    entry_ts_ms_ = day_base_ms + cfg_.entry_hour * 3'600'000LL + cfg_.entry_min * 60'000LL;
+    exit_ts_ms_  = day_base_ms + cfg_.exit_hour  * 3'600'000LL + cfg_.exit_min  * 60'000LL;
+
+    vix_open_     = ctx.vix_open;
+    expiry_ts_ms_ = day_base_ms + 15 * 3'600'000LL + 30 * 60'000LL;  // 15:30 IST
+
+    // VIX filter — disabled entirely when vix_abs_cap == 0 or no VIX data
+    if (cfg_.vix_abs_cap > 0.0f && ctx.vix_open > 0.0f) {
+        if (ctx.vix_open < cfg_.vix_floor) {
+            spdlog::info("IronButterfly: skip {} — VIX {:.2f} < floor {:.2f} (premium too thin)",
+                         std::format("{:%Y-%m-%d}", ctx.date),
+                         ctx.vix_open, cfg_.vix_floor);
+            skip_day_ = true;
+            return;
+        }
+        if (ctx.vix_open > cfg_.vix_abs_cap) {
+            spdlog::info("IronButterfly: skip {} — VIX {:.2f} > cap {:.2f} (market too chaotic)",
+                         std::format("{:%Y-%m-%d}", ctx.date),
+                         ctx.vix_open, cfg_.vix_abs_cap);
+            skip_day_ = true;
+            return;
+        }
+        spdlog::debug("IronButterfly: VIX ok {} — {:.2f} in [{:.2f}, {:.2f}]",
+                      std::format("{:%Y-%m-%d}", ctx.date),
+                      ctx.vix_open, cfg_.vix_floor, cfg_.vix_abs_cap);
+    }
 }
 
 void IronButterfly::on_bar(const BarEvent& bar, Portfolio& port,
                            const ExecutionSimulator& sim) {
+    if (skip_day_) return;
+
     last_bar_ = bar;
 
-    if (!port.has_open_trade()) {
-        if (!entered_) try_enter(bar, port, sim);
-    } else {
+    if (port.has_open_trade()) {
+        // Force-close at exit time (before stop-loss check — stop-loss should have
+        // already fired if breached earlier in the session)
+        if (bar.timestamp_ms >= exit_ts_ms_) {
+            close_at(bar, port, sim, ExitReason::eod);
+            return;
+        }
         check_stop_loss(bar, port, sim);
+    } else if (!entered_ && bar.timestamp_ms >= entry_ts_ms_) {
+        try_enter(bar, port, sim);
     }
 }
 
@@ -33,8 +149,16 @@ void IronButterfly::on_day_end(Portfolio& port, const ExecutionSimulator& sim) {
 void IronButterfly::try_enter(const BarEvent& bar, Portfolio& port,
                               const ExecutionSimulator& sim) {
     const float step = static_cast<float>(cfg_.strike_step);
-    const float atm  = std::round(bar.spot.close / step) * step;
-    const float wing = static_cast<float>(cfg_.wing_width);
+    const float spot = bar.spot.close;
+    const float atm  = std::round(spot / step) * step;
+
+    const float hours_left = static_cast<float>(expiry_ts_ms_ - bar.timestamp_ms) / 3'600'000.0f;
+    float wing;
+    if (cfg_.wing_width > 0) {
+        wing = static_cast<float>(cfg_.wing_width);
+    } else {
+        wing = delta_wing_offset(spot, vix_open_, std::max(0.25f, hours_left), cfg_.delta_target);
+    }
 
     const auto* sc = bar.chain_bar(atm,        OT::CE);
     const auto* sp = bar.chain_bar(atm,        OT::PE);
@@ -49,10 +173,10 @@ void IronButterfly::try_enter(const BarEvent& bar, Portfolio& port,
 
     const int32_t ls = lot_size_;
     Trade t;
-    t.expiry     = date_;
-    t.atm_strike = atm;
-    t.wing_width = cfg_.wing_width;
-    t.lot_size   = ls;
+    t.expiry      = date_;
+    t.atm_strike  = atm;
+    t.wing_width  = static_cast<int32_t>(wing);  // actual realized offset (delta-based or fixed)
+    t.lot_size    = ls;
     t.exit_reason = ExitReason::eod;
 
     // [0] sell ATM CE, [1] sell ATM PE, [2] buy wing CE, [3] buy wing PE
@@ -62,8 +186,17 @@ void IronButterfly::try_enter(const BarEvent& bar, Portfolio& port,
     t.legs[3] = { atm - wing, OT::PE, +1, sim.fill_price(bp->close, +1), 0.0f, bar.timestamp_ms, 0, ls };
 
     const float net_credit = t.max_premium_collected();
-    spdlog::debug("IronButterfly: ENTER ts={} atm={:.0f} sc={:.2f} sp={:.2f} bc={:.2f} bp={:.2f} net_credit={:.2f}",
-                  bar.timestamp_ms, atm,
+    const float sigma      = vix_open_ / 100.0f;
+    const float T_entry = std::max(0.25f, hours_left) / kTradingHoursPerYear;
+    const float sigT    = sigma * std::sqrt(T_entry);
+    if (sigT > 0.0f) {
+        // Both body legs at same ATM strike: net_delta = 1 - 2×N(d1_atm). Wings cancel.
+        const float d1 = (std::log(spot / atm) + 0.5f * sigma * sigma * T_entry) / sigT;
+        t.net_delta_entry = 1.0f - 2.0f * norm_cdf(d1);
+    }
+
+    spdlog::debug("IronButterfly: ENTER ts={} atm={:.0f} delta={:+.3f} sc={:.2f} sp={:.2f} bc={:.2f} bp={:.2f} credit={:.2f}",
+                  bar.timestamp_ms, atm, t.net_delta_entry,
                   t.legs[0].entry_price, t.legs[1].entry_price,
                   t.legs[2].entry_price, t.legs[3].entry_price,
                   net_credit);
@@ -74,21 +207,24 @@ void IronButterfly::try_enter(const BarEvent& bar, Portfolio& port,
 
 void IronButterfly::check_stop_loss(const BarEvent& bar, Portfolio& port,
                                     const ExecutionSimulator& sim) {
-    const auto& trade      = port.current_trade();
-    const float max_credit = trade.max_premium_collected();
-    if (max_credit <= 0) return;
+    const auto& trade = port.current_trade();
 
-    std::array<float, 4> marks;
+    // Total Premium Stop: exit when the combined mark of all 4 legs exceeds
+    // initial combined premium by stop_loss_pct (e.g. 0.50 = +50% expansion).
+    // Measured on per-unit prices; lot_size is uniform across legs and cancels.
+    float total_entry = 0.0f, total_current = 0.0f;
     for (int i = 0; i < 4; ++i) {
         const auto* rb = bar.latest_chain_bar(trade.legs[i].strike, trade.legs[i].type);
-        marks[i] = rb ? rb->close : trade.legs[i].entry_price;
+        const float mark = rb ? rb->close : trade.legs[i].entry_price;
+        total_entry   += trade.legs[i].entry_price;
+        total_current += mark;
     }
 
-    const float upnl = trade.unrealized_pnl(marks);
-    spdlog::debug("IronButterfly: SL check ts={} upnl={:.2f} threshold={:.2f}",
-                  bar.timestamp_ms, upnl, -cfg_.stop_loss_pct * max_credit);
-    if (upnl < -cfg_.stop_loss_pct * max_credit) {
-        spdlog::debug("IronButterfly: STOP_LOSS triggered upnl={:.2f}", upnl);
+    const float threshold = total_entry * (1.0f + cfg_.stop_loss_pct);
+    spdlog::debug("IronButterfly: SL check ts={} total_entry={:.2f} total_current={:.2f} threshold={:.2f}",
+                  bar.timestamp_ms, total_entry, total_current, threshold);
+    if (total_entry > 0.0f && total_current > threshold) {
+        spdlog::debug("IronButterfly: STOP_LOSS triggered total_current={:.2f}", total_current);
         close_at(bar, port, sim, ExitReason::stop_loss);
     }
 }
