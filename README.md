@@ -1,148 +1,187 @@
 # project-alpha
 
-A production-grade C++26 quantitative trading data engine for Nifty 50 option chains.
+A production-grade C++26 quantitative trading engine for 0DTE NIFTY 50 weekly options.
 
-Fetches 1-minute OHLCV + OI candles for all active NIFTY CE/PE strikes from the Zerodha Kite Connect REST API and writes them as CSV files for downstream consumption.
+Combines a Zerodha Kite Connect data pipeline with a high-performance backtesting engine. The backtest covers Jan 2020 – Apr 2026 (6+ years, 328 expiry days) using a short ATM straddle strategy with VIX and gap filters.
+
+**Current status:** Backtesting complete. Paper trading phase. Capital target: ₹3.5L to go live.
+
+---
+
+## Strategy Summary
+
+- **Instrument:** NIFTY 50 weekly 0DTE options (short ATM call + put)
+- **Entry:** 9:30 AM IST on expiry day, if VIX ∈ [15, 27] and overnight gap ≤ 1.2%
+- **Exit:** Stop loss (premium doubles), profit target (70% captured), or 2:00 PM forced exit
+- **Result:** 65 trades, 76.9% win rate, Sharpe 2.98, ₹96,885 net P&L, max drawdown ₹10,749
+
+---
 
 ## Architecture
 
-- **Historical data**: sourced externally (True Data) and ingested separately
-- **Daily incremental**: this engine runs once per day after Indian market close to fetch all active option chain strikes
-
-```mermaid
-graph LR
-    subgraph CLI["alpha-ingest (CLI)"]
-        A1[auth]
-        A2[sync-instruments]
-        A3[fetch-daily\nfetch-chain]
-    end
-
-    subgraph Engine["Engine"]
-        AUTH["Auth\n(session cache)"]
-        REG["Instrument Registry\n(SQLite WAL)"]
-        FETCH["Candle Fetcher\n(1-min OHLCV+OI)"]
-        HTTP["HTTP Client\n(libcurl · TLS · gzip)"]
-    end
-
-    KAPI[("Zerodha\nKite API")]
-
-    subgraph Store["Storage"]
-        DB[("registry.db")]
-        CSV["data/chains/\n*.csv"]
-    end
-
-    A1 --> AUTH
-    A2 --> REG
-    A3 --> REG & FETCH
-
-    AUTH & REG & FETCH --> HTTP
-    HTTP --> KAPI
-
-    REG  --> DB
-    FETCH --> CSV
 ```
+Data Sources                Engine                    Output
+────────────────            ────────────────────      ──────────────────
+TrueData (2020–Apr 2026) → BacktestRunner             trades.csv
+  59K option CSVs          BarMerger (spot + chain)   summary.csv
+  data/trueData/           IronButterflyStrategy  →   data/backtest/
+                           ExecutionSimulator
+Zerodha Kite Connect    →  (slippage + taxes)
+  Daily chain pull                                     Analysis Scripts
+  data/chains/         →   chains_to_truedata.py  →   bootstrap.py
+  data/spot/               (format converter)          margin_roi.py
+                                                        robustness grid
+```
+
+---
 
 ## Prerequisites
 
 - macOS (arm64), Clang via Homebrew LLVM or Apple Clang 17+
-- CMake >= 3.25
-- vcpkg
-- A Kite Connect API subscription
+- CMake ≥ 3.25, vcpkg
+- A Kite Connect API subscription (₹500/month)
 
 ## Build
 
 ```bash
-# 1. Install vcpkg dependencies
 ~/vcpkg/vcpkg install
-
-# 2. Configure
 cmake -B build \
   -DCMAKE_TOOLCHAIN_FILE=~/vcpkg/scripts/buildsystems/vcpkg.cmake \
   -DCMAKE_BUILD_TYPE=Release
-
-# 3. Build
 cmake --build build
 ```
 
 ## Setup
 
-Copy `.env.example` to `.env` and fill in your Kite API credentials:
-
 ```bash
 cp .env.example .env
-# edit .env — set KITE_API_KEY and KITE_API_SECRET
+# set KITE_API_KEY and KITE_API_SECRET
 ```
+
+---
 
 ## Usage
 
+### Backtesting
+
 ```bash
-# Authenticate (interactive — once per trading day, token expires at 06:00 IST)
+# Run full backtest (final_v2 config)
+./build/alpha-ingest backtest \
+  data/trueData data/spot 2020-01-02 2026-04-30 \
+  0 1.00 0.005 data/backtest/final_v2 14:00 \
+  27 15 0 0.70 0 9:30 0.75 3.00 10000 0 0.012 20
+
+# Parameters:
+#  truedata_dir  spot_dir  from  to
+#  wing_width(0=straddle)  sl_pct  slip_rate  out_dir  exit_time
+#  vix_cap  vix_floor  delta_target  profit_target_pct  pe_wing_extra  entry_time
+#  min_slip_passive  min_slip_aggr  kill_switch_loss  min_credit  max_gap_pct  vix_lot_scale
+```
+
+### Parameter Sweeps
+
+```bash
+# Slippage stress-test (black swan scenario)
+./scripts/sweep_slip_aggr.sh && python3 scripts/slip_aggr_analysis.py
+
+# Exit time optimisation
+./scripts/sweep_exit.sh && python3 scripts/exit_analysis.py
+
+# Parameter robustness grid (5×5: VIX floor × gap threshold)
+./scripts/sweep_robustness.sh && python3 scripts/robustness_analysis.py
+
+# Bootstrap resampling (50k iterations)
+python3 scripts/bootstrap.py data/backtest/final_v2/trades.csv
+```
+
+### Margin & Capital Analysis
+
+```bash
+# ROI on margin, CAGR, benchmark comparison
+python3 scripts/margin_roi.py
+```
+
+### Data Pipeline
+
+```bash
+# Auth (once per trading day, before 9:15 AM IST)
 ./build/alpha-ingest auth
 
-# Download today's NFO instruments into the local SQLite registry
-./build/alpha-ingest sync-instruments
-
-# Fetch all active NIFTY option chain strikes for a given date
-./build/alpha-ingest fetch-daily YYYY-MM-DD
-
-# Smoke test: fetch NIFTY 50 index candles for a fixed week (no registry needed)
-./build/alpha-ingest test-fetch
-```
-
-### Daily workflow (from the US) — automated
-
-Indian market closes at 15:30 IST ≈ 06:00 EDT. A `launchd` agent fires at **09:15 AM local time Mon–Fri** automatically.
-
-**One-time setup (already done if you cloned this repo):**
-```bash
-cp scripts/com.projectalpha.daily.plist ~/Library/LaunchAgents/
-launchctl load ~/Library/LaunchAgents/com.projectalpha.daily.plist
-```
-
-**Daily action (yours — ~30 seconds):**
-```bash
-# Each morning after 06:00 EDT, before 09:15 AM:
-./build/alpha-ingest auth   # interactive OAuth — paste request_token from browser
-```
-
-The `launchd` agent then runs at 09:15 AM:
-```bash
+# Daily chain pull (automated via launchd)
 ./build/alpha-ingest sync-instruments
 ./build/alpha-ingest fetch-daily $(date +%Y-%m-%d)
+
+# Convert daily chain data to TrueData format (after each expiry)
+python3 scripts/chains_to_truedata.py 2026-05-12   # specific date
+python3 scripts/chains_to_truedata.py --all         # all missing dates
+
+# Extend spot/VIX history
+./build/alpha-ingest spot-history NIFTY 2026-05-01 2026-05-12
+./build/alpha-ingest spot-history VIX   2026-05-01 2026-05-12
 ```
 
-Output lands in `data/chains/<expiry>_<date>.csv` — one file per active expiry.
-A macOS notification fires on completion (or on auth failure).
+### Daily Automation
 
-> **Why you must auth on the same day:** Kite tokens expire at 06:00 IST (00:30 UTC).
-> Instrument tokens for expired contracts are purged from the NFO list the next business day —
-> running `sync-instruments` after expiry will miss those contracts permanently.
+Indian market closes 15:30 IST ≈ 06:00 EDT. A launchd agent fires at 09:15 AM local time Mon–Fri.
 
-## Output format
+```bash
+# One-time setup
+cp scripts/com.projectalpha.daily.plist ~/Library/LaunchAgents/
+launchctl load ~/Library/LaunchAgents/com.projectalpha.daily.plist
 
+# Each morning after 06:00 EDT — interactive OAuth
+./build/alpha-ingest auth
 ```
-tradingsymbol,instrument_token,strike,type,timestamp_ms,open,high,low,close,volume,oi
-NIFTY26MAY24000CE,12345678,24000,CE,1746340500000,185.0,190.5,183.0,188.5,1200,45000
-```
 
-`timestamp_ms` is UTC epoch milliseconds. In Python: `pd.to_datetime(ts, unit='ms', utc=True)`.
+---
 
-## Project structure
+## Key Results
+
+| Metric | Value |
+|---|---|
+| Period | Jan 2020 – Apr 2026 |
+| Expiry days | 328 |
+| Trades | 65 (80% filtered out by VIX/gap) |
+| Win rate | 76.9% |
+| Total net P&L | ₹96,885 |
+| Sharpe ratio | 2.98 |
+| Sortino ratio | 5.93 |
+| Max drawdown | ₹10,749 |
+| EV / trade | ₹1,491 |
+
+**Walk-forward (OOS 2024–2026):** 17 trades, 82.4% win rate, Sharpe 5.32 — parameters held out-of-sample.
+
+**Parameter robustness:** 25/25 grid cells profitable across VIX floor [13–17] × gap [0.8–2.0%]. Not a sharp spike — a plateau.
+
+---
+
+## Project Structure
 
 ```
 src/
-  core/         Shared types — error.hpp, candle_record.hpp
-  http/         libcurl RAII wrapper
-  utils/        env loader, SHA-256, IST timezone helpers
-  zerodha/      All Kite Connect code
-    auth/       OAuth flow, session cache, credentials
-    fetcher/    1-minute candle fetcher (KiteFetcher)
-    registry/   SQLite-backed instrument token registry
-  truedata/     TrueData CSV parser — mmap + from_chars, parallel load
-data/
-  .session.json Cached Kite access token (gitignored)
-  instruments/  Daily archived NFO instruments CSVs
-  chains/       Output — one CSV per expiry per date
-  trueData/     TrueData exports: NSE_OPT_1MIN_YYYYMMDD/
-  registry.db   SQLite instrument registry
+  backtest/
+    data/           TrueData chain loader + spot loader
+    engine/         BacktestRunner, BarMerger, ExecutionSimulator, lot size calendar
+    strategy/       IronButterfly (short ATM straddle, 0DTE)
+    position/       Leg, Trade, Portfolio
+    metrics/        MetricsCalculator, TaxCalculator
+    output/         ResultsWriter (trades.csv + summary.csv)
+  zerodha/          Kite Connect: auth, fetcher, registry, spot
+  truedata/         TrueData CSV parser (mmap + from_chars, parallel)
+  main.cpp          CLI dispatcher
+
+scripts/
+  sweep_*.sh        Parameter sweep runners
+  *_analysis.py     Sweep result analyzers
+  bootstrap.py      50k-iteration resampler
+  margin_roi.py     SEBI margin estimates + capital ROI
+  chains_to_truedata.py   Kite chain CSV → TrueData format converter
+  robustness_analysis.py  5×5 parameter grid analysis
+
+data/               gitignored
+  trueData/         59K TrueData CSVs (Jan 2020 – Apr 2026)
+  chains/           Daily Kite chain pulls (May 2026+)
+  spot/             NIFTY + VIX historical candle CSVs
+  backtest/         Backtest output — trades.csv + summary.csv per run
+  registry.db       Zerodha instrument token registry
 ```

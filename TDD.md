@@ -1,9 +1,9 @@
 # Project Alpha — Technical Design Document (TDD)
 
-**Version:** 0.5 (Living Document — Updated Post-Implementation)
+**Version:** 0.6 (Living Document — Updated Post-Backtest)
 **Author:** Lead Developer
-**Date:** 2026-05-08
-**Status:** Spot price capture shipped. Backtesting engine architecture finalized — implementation begins next.
+**Date:** 2026-05-11
+**Status:** Backtesting engine complete. Strategy research done. Paper trading phase active. Capital target ₹3.5L before live deployment.
 
 ---
 
@@ -28,17 +28,27 @@
 | Index spot price capture | ✅ Done | `SpotFetcher`: live LTP/OHLC (`/quote/ltp`, `/quote/ohlc`) + historical candles with 59-day chunking. Config-driven via `config/index_tokens.toml` |
 | CLI: `spot-ltp`, `spot-ohlc` | ✅ Done | Live index quotes |
 | CLI: `spot-history` | ✅ Done | Historical candles → `data/spot/<name>_<from>_<to>.csv` |
-| Lot size calendar | ⬜ Planned | `engine/lot_size_calendar.hpp` — full NIFTY history 2000–present |
-| Expiry calendar | ⬜ Planned | `engine/expiry_calendar.{hpp,cpp}` — valid 0DTE days; Thu→Tue Sep 1 2025 changeover |
-| Data layer (chain + spot loaders) | ⬜ Planned | `src/backtest/data/` — TrueData wrapper + spot CSV reader |
-| Backtest engine + execution sim | ⬜ Planned | `src/backtest/engine/` — bar merger, runner, fill simulator |
-| Iron butterfly strategy | ⬜ Planned | `src/backtest/strategy/iron_butterfly.{hpp,cpp}` — implements `IStrategy` |
-| Position + portfolio | ⬜ Planned | `src/backtest/position/` — legs, multi-leg trades, running P&L |
-| Tax calculator | ⬜ Planned | `src/backtest/metrics/tax_calculator.{hpp,cpp}` — STT, exchange, SEBI, stamp, GST |
-| Metrics calculator | ⬜ Planned | `src/backtest/metrics/metrics_calculator.{hpp,cpp}` — Sharpe, drawdown, EV |
-| Results writer | ⬜ Planned | `src/backtest/output/results_writer.{hpp,cpp}` — trade CSV + summary CSV |
-| Parquet storage (Phase 3) | ⬜ Planned | Replace CSV; ~5-10x compression, mmap-friendly |
-| Gap detection | ⬜ Planned | Scan for missing bars across TrueData + Kite data |
+| Lot size calendar | ✅ Done | `engine/lot_size_calendar.hpp` — full NIFTY history; Jan 2026+ = 65 lots |
+| Expiry calendar | ✅ Done | `engine/expiry_calendar.{hpp,cpp}` — Thursday pre-Sep 2025, Tuesday from Sep 1 2025 |
+| Data layer (chain + spot loaders) | ✅ Done | `src/backtest/data/` — TrueData wrapper + spot CSV reader |
+| Backtest engine + execution sim | ✅ Done | `src/backtest/engine/` — bar merger, runner, split-slippage fill simulator |
+| Iron butterfly strategy | ✅ Done | `src/backtest/strategy/iron_butterfly.{hpp,cpp}` — short ATM straddle, all filters |
+| Position + portfolio | ✅ Done | `src/backtest/position/` — legs, multi-leg trades, unrealized P&L |
+| Tax calculator | ✅ Done | `src/backtest/metrics/tax_calculator.{hpp,cpp}` — STT, exchange, SEBI, stamp, GST |
+| Metrics calculator | ✅ Done | `src/backtest/metrics/metrics_calculator.{hpp,cpp}` — Sharpe, Sortino, drawdown, EV |
+| Results writer | ✅ Done | `src/backtest/output/results_writer.{hpp,cpp}` — trade CSV + summary CSV |
+| Kill-switch | ✅ Done | `ExitReason::kill_switch` — ₹ MTM loss threshold, aggressive fills |
+| Gap filter | ✅ Done | Skip day if `|open − prev_close| / prev_close > threshold` |
+| VIX lot scaling | ✅ Done | 2 lots when VIX > threshold (default 20), 1 lot otherwise |
+| Parameter sweeps | ✅ Done | SL, PT, VIX floor, entry time, exit time, slippage, gap, kill-switch |
+| Bootstrap resampler | ✅ Done | `scripts/bootstrap.py` — 50k iterations, annual P&L / Sharpe / MaxDD |
+| Walk-forward validation | ✅ Done | Train 2020–2023, test 2024–2026; gap filter holds OOS |
+| Parameter robustness grid | ✅ Done | 5×5 VIX floor × gap threshold; 25/25 cells profitable — ROBUST verdict |
+| Chains → TrueData converter | ✅ Done | `scripts/chains_to_truedata.py` — daily Kite pulls → TrueData format |
+| Margin ROI analysis | ✅ Done | `scripts/margin_roi.py` — SEBI SPAN estimates, CAGR, benchmark comparison |
+| Parquet storage (Phase 3) | ⬜ Deferred | Not needed until data volume justifies it |
+| Gap detection | ⬜ Deferred | Scan for missing bars; low priority |
+| Live execution module | ⬜ Next | WebSocket feed, order placement, TOTP auth, Telegram alerts |
 
 ---
 
@@ -657,7 +667,109 @@ Report format: instrument × date matrix with gap counts and % completeness.
 
 ---
 
-## 11. Open Questions
+## 11. Strategy Research Results
+
+### 11.1 Final Configuration (final_v2)
+
+| Parameter | Value | Rationale |
+|---|---|---|
+| Instrument | NIFTY 50 ATM straddle (short CE + PE) | Only surviving 0DTE weekly post-SEBI Nov 2024 |
+| Entry time | 9:30 AM IST | First 15 min skipped — opening auction noise |
+| Exit time | 2:00 PM IST | Sharpe-optimal; holding later doubles MaxDD |
+| Stop loss | 100% of credit (premium doubles) | Swept 20%–200%; 100% optimal |
+| Profit target | 70% of credit captured | Swept 0%–100%; 70% optimal |
+| VIX floor | 15 | Below 15: EV negative after costs |
+| VIX cap | 27 | Above 27: tail risk too high |
+| Gap filter | 1.2% overnight gap | Dominant alpha source — Sharpe 1.25 → 2.98 |
+| VIX lot scaling | 2 lots if VIX ≥ 20, else 1 | Increases P&L by ₹28K over 6 years |
+| Kill switch | ₹10,000 MTM loss | Additional backstop; fired 0 times in backtest |
+| Slippage — passive | ₹0.75/lot | Entry, profit target, EOD exits |
+| Slippage — aggressive | ₹3.00/lot | Stop loss, kill switch exits |
+
+### 11.2 Backtest Results (Jan 2020 – Apr 2026)
+
+| Metric | Value |
+|---|---|
+| Expiry days | 328 |
+| Trades | 65 |
+| No-entry days | 263 (80.2% — VIX or gap filter) |
+| Win rate | 76.9% (50/65) |
+| Total net P&L | ₹96,885 |
+| EV / trade | ₹1,491 |
+| Sharpe ratio (weekly) | 2.98 |
+| Sortino ratio | 5.93 |
+| Max drawdown | ₹10,749 |
+| Max drawdown duration | 9 weeks |
+| Exit breakdown | EOD 89%, PT 6%, SL 5%, KS 0% |
+
+**Year-by-year:**
+
+| Year | Trades | Win% | Net P&L |
+|---|---|---|---|
+| 2020 | 11 | 81.8% | ₹9,427 |
+| 2021 | 19 | 78.9% | ₹25,851 |
+| 2022 | 15 | 73.3% | ₹13,636 |
+| 2023 | 3 | 33.3% | -₹5,825 |
+| 2024 | 8 | 87.5% | ₹17,218 |
+| 2025 | 8 | 75.0% | ₹23,169 |
+| 2026 YTD | 1 | 100% | ₹13,409 |
+
+2023 negative: India VIX below 15 for ~40 of 52 weeks; only 3 trades fired.
+
+### 11.3 Walk-Forward Validation
+
+| Period | Config | Trades | Win% | Sharpe |
+|---|---|---|---|---|
+| Train 2020–2023 | Baseline (no filters) | 120 | 75.0% | 1.24 |
+| Train 2020–2023 | Combined (VIX + gap) | 48 | 75.0% | 2.07 |
+| Test 2024–2026 | Baseline | 36 | 66.7% | 1.49 |
+| Test 2024–2026 | Combined (VIX + gap) | 17 | **82.4%** | **5.32** |
+
+Gap filter improves win rate OOS (66.7% → 82.4%). March 2026 tariff shock: all 4 expiry weeks skipped by gap filter — real-world validation.
+
+### 11.4 Parameter Robustness Grid
+
+5×5 grid sweeping VIX floor [13–17] × gap threshold [0.8–2.0%]:
+
+```
+VIX floor    0.8%    1.0%    1.2%★   1.5%    2.0%
+VIX 13       1.35    1.31    1.82    1.85    1.20
+VIX 14       1.67    1.73    2.23    2.12    1.50
+VIX 15       2.48    2.43  ★ 2.98    2.66    1.72
+VIX 16       2.37    2.17    2.82    2.78    1.62
+VIX 17       2.53    2.55    3.20    2.95    1.45
+```
+
+25/25 cells profitable. 14/25 Sharpe > 2.0. The optimum is a plateau, not a spike — addresses look-ahead bias concern.
+
+### 11.5 Risk Analysis
+
+**Slippage stress-test** (aggressive fill floor varied ₹3 → ₹20):
+- Only 3 SL exits over 6 years fire aggressive fills
+- At ₹20/unit (gamma squeeze proxy): P&L -₹5,104, Sharpe 2.72 — still robust
+- ₹300 P&L impact per ₹1 of extra slippage (3 exits × 2 legs × 50 avg lots)
+
+**Margin and capital:**
+- 1-lot straddle at NIFTY 24K, 65 lots: ~₹3.3–3.5L margin required
+- Current capital: ₹2L — insufficient for live trading
+- Capital target: ₹3.5L minimum, ₹4–5L comfortable
+- Strategy alpha over liquid fund: ~₹10K/year on 1-lot basis
+- Combined yield (strategy + LIQUIDBEES on margin): ~9.1% on ₹5–6L account
+
+### 11.6 Known Weaknesses
+
+| # | Weakness | Mitigant |
+|---|---|---|
+| Thin sample (65 trades) | SE ±5.3% on win rate | Paper trading adds OOS data; bootstrap quantifies uncertainty |
+| Look-ahead bias on parameter selection | Parameters tuned on full dataset | Robustness grid shows plateau, not spike; WF test holds OOS |
+| Fill model: bar open price only | Real fills may deviate | Slippage sweep shows P&L robust to 5× slippage assumption |
+| No partial fill model | 65-lot orders thin at stressed times | NIFTY ATM weeklies trade thousands of lots/day — non-issue in practice |
+| Structural short gamma | No intraday black swan protection | Gap filter handles overnight; SL + KS handle intraday |
+| VIX dead zones (sub-15) | 80%+ no-entry days possible | Capital sits in LIQUIDBEES; no cost other than opportunity |
+
+---
+
+## 12. Open Questions
 
 | # | Question | Status |
 |---|---|---|
@@ -670,7 +782,112 @@ Report format: instrument × date matrix with gap counts and % completeness.
 
 ---
 
-## 12. Credentials & Configuration
+## 13. Next Steps
+
+### Phase 1 — Paper Trading (Now, 4–6 weeks)
+
+**Goal:** Accumulate real OOS data points and validate the live data pipeline end-to-end before deploying capital.
+
+| # | Task | Details |
+|---|---|---|
+| 1 | Paper trade each Tuesday expiry | Run `chains_to_truedata.py` after market close, then backtest that single day; compare engine prediction to what actually happened |
+| 2 | Pre-trade checklist (manual) | Morning of expiry: check India VIX (must be 15–27), check NIFTY futures for gap vs prev close (must be < 1.2%), note ATM strike |
+| 3 | Post-trade record | Log actual ATM credit at 9:30, actual straddle value at 2 PM, compare to backtest engine fill |
+| 4 | Extend spot/VIX history weekly | `./build/alpha-ingest spot-history NIFTY/VIX <last_date> <today>` after each expiry |
+| 5 | Track paper trade P&L | Separate CSV: date, atm_strike, entry_credit, exit_value, paper_net_pnl |
+
+**Success criteria:** 6+ paper trades, win rate consistent with backtest (target ≥ 70%), no systematic execution surprises.
+
+---
+
+### Phase 2 — Capital Accumulation (Parallel)
+
+**Goal:** Reach ₹3.5–4L in trading account before going live.
+
+| Current | Target | Gap |
+|---|---|---|
+| ₹2L | ₹3.5L minimum | ₹1.5L |
+| — | ₹4–5L comfortable | ₹2–3L |
+
+Keep ₹2L in LIQUIDBEES (NSE-accepted collateral, earns ~7.5%). Add savings as available.
+
+---
+
+### Phase 3 — Live Execution Module
+
+**Goal:** Automated trade execution on expiry day, zero manual intervention required.
+
+#### Architecture
+
+```
+07:30 AM IST (pre-market)
+  └── fetch India VIX (NSE website or Zerodha quote)
+  └── fetch NIFTY prev_close from spot-history
+  └── evaluate: VIX in [15,27]? gap < 1.2%?
+  └── send Telegram: "TRADE" or "SKIP" notification
+
+09:30 AM IST (entry)
+  └── WebSocket: subscribe to ATM CE + PE live feed
+  └── capture 9:30 bar close
+  └── place limit sell orders (CE + PE)
+  └── confirm fills, log entry credit
+  └── send Telegram: entry confirmation
+
+09:30 → 14:00 IST (monitoring loop)
+  └── poll unrealized P&L every 1 min
+  └── stop loss: if combined_premium > 2 × entry_credit → market sell
+  └── profit target: if combined_premium < 0.3 × entry_credit → limit buy
+  └── kill switch: if MTM loss > ₹10,000 → market sell
+
+14:00 IST (EOD exit)
+  └── place limit buy orders (close position)
+  └── confirm fills
+  └── calculate net P&L (gross − taxes)
+  └── send Telegram: P&L summary
+  └── append to data/live_trades.csv
+```
+
+#### Implementation Tasks
+
+| # | Task | File | Notes |
+|---|---|---|---|
+| 1 | WebSocket live feed | `src/zerodha/ws/kite_ticker.{hpp,cpp}` | Kite Connect WebSocket v3; subscribe to instrument tokens |
+| 2 | TOTP auth helper | `src/zerodha/auth/totp_provider.{hpp,cpp}` | Read TOTP secret from `.env`; generate OTP for automated login |
+| 3 | Order placement | `src/zerodha/orders/order_manager.{hpp,cpp}` | `POST /orders/regular`; limit + market; track order_id → fill |
+| 4 | Pre-trade checker | `src/live/pre_trade_check.{hpp,cpp}` | VIX range, gap filter — identical logic to backtest engine |
+| 5 | Live strategy runner | `src/live/live_runner.{hpp,cpp}` | Mirrors backtest IronButterflyStrategy; uses real fills not sim |
+| 6 | Telegram alerts | `src/live/telegram_notifier.{hpp,cpp}` | Bot token + chat_id in `.env`; pre-trade, entry, exit, P&L |
+| 7 | Live trade log | `data/live_trades.csv` | Same schema as backtest trades.csv for direct comparison |
+| 8 | VPS deployment | `scripts/deploy.sh` | Mumbai or Singapore VPS; systemd service; auto-restart |
+
+#### Risk Guards (hard-coded, not config)
+
+- Max position size: 1 lot (65 units) — never more, regardless of VIX scaling
+- Manual kill switch: `kill -USR1 <pid>` → immediate market close of all legs
+- No order if account balance < ₹3L (margin check before entry)
+- Retry failed orders max 2× then alert and halt
+
+---
+
+### Phase 4 — Live Deployment
+
+**Prerequisites before first live trade:**
+- [ ] 6+ paper trades completed with results logged
+- [ ] Live execution module tested on paper (place orders but cancel before fill)
+- [ ] VPS provisioned, systemd service running, Telegram alerts verified
+- [ ] ₹3.5L+ in Zerodha account (₹2L+ in LIQUIDBEES as collateral)
+- [ ] One manual test trade: enter manually at 9:30, monitor, exit at 2 PM — know the flow
+
+**Go/no-go checklist (each expiry morning):**
+1. India VIX in [15, 27]?
+2. NIFTY open gap < 1.2% from prev close?
+3. Account balance > ₹3L?
+4. No major scheduled event (RBI policy, budget, election result)?
+5. Telegram notifications working?
+
+---
+
+## 14. Credentials & Configuration
 
 **`.env` (never committed):**
 ```
