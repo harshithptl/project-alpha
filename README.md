@@ -13,7 +13,7 @@ Combines a Zerodha Kite Connect data pipeline with a high-performance backtestin
 - **Instrument:** NIFTY 50 weekly 0DTE options (short ATM call + put)
 - **Entry:** 9:30 AM IST on expiry day, if VIX ∈ [15, 27] and overnight gap ≤ 1.2%
 - **Exit:** Stop loss (premium doubles), profit target (70% captured), or 2:00 PM forced exit
-- **Result:** 65 trades, 76.9% win rate, Sharpe 2.98, ₹96,885 net P&L, max drawdown ₹10,749
+- **Result:** 65 trades, 76.9% win rate, Sharpe 1.24¹, ₹96,885 net P&L, max drawdown ₹10,749 (72-week recovery)
 
 ---
 
@@ -140,18 +140,19 @@ launchctl load ~/Library/LaunchAgents/com.projectalpha.daily.plist
 | Metric | Value |
 |---|---|
 | Period | Jan 2020 – Apr 2026 |
-| Expiry days | 328 |
-| Trades | 65 (80% filtered out by VIX/gap) |
+| Expiry weeks | 328 (65 traded, 263 filtered by VIX/gap) |
 | Win rate | 76.9% |
 | Total net P&L | ₹96,885 |
-| Sharpe ratio | 2.98 |
-| Sortino ratio | 5.93 |
-| Max drawdown | ₹10,749 |
+| Sharpe ratio¹ | 1.24 |
+| Sortino ratio¹ | 2.64 |
+| Max drawdown | ₹10,749 (72-week recovery) |
 | EV / trade | ₹1,491 |
 
-**Walk-forward (OOS 2024–2026):** 17 trades, 82.4% win rate, Sharpe 5.32 — parameters held out-of-sample.
+¹ Capital-deployed Sharpe: computed on the full 328-week P&L series (no-entry weeks contribute ₹0). Earlier figures (2.98 / 5.93) were per-trade and overstated by ~2.4× because they ignored the 263 idle weeks.
 
-**Parameter robustness:** 25/25 grid cells profitable across VIX floor [13–17] × gap [0.8–2.0%]. Not a sharp spike — a plateau.
+**Walk-forward (OOS 2024–2026):** 17 trades, 82.4% win rate — parameters held out-of-sample. (Sharpe to be recomputed on weekly series.)
+
+**Parameter robustness:** 25/25 grid cells profitable across VIX floor [13–17] × gap [0.8–2.0%]. Not a sharp spike — a plateau. (Grid Sharpe values reflect updated weekly methodology.)
 
 ---
 

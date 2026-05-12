@@ -10,14 +10,13 @@ Usage:
 """
 
 import sys
-import csv
-import math
 from pathlib import Path
+from lib.metrics import load_trades, discover_runs, core_metrics, TRAIN_CUTOFF
 
-SWEEP_DIR   = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("data/backtest/sweep_slippage")
-TRAIN_CUTOFF = "2023-01-01"
+SWEEP_DIR = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("data/backtest/sweep_slippage")
 
-SLIP_ORDER  = ["passive_0", "passive_0_50", "passive_0_75", "passive_1_00", "passive_1_50", "passive_2_00"]
+SLIP_ORDER  = ["passive_0", "passive_0_50", "passive_0_75", "passive_1_00",
+               "passive_1_50", "passive_2_00"]
 SLIP_LABELS = {
     "passive_0":    "₹0.00",
     "passive_0_50": "₹0.50",
@@ -28,57 +27,21 @@ SLIP_LABELS = {
 }
 
 
-def load_trades(path: Path) -> list[dict]:
-    with open(path) as f:
-        return list(csv.DictReader(f))
-
-
 def metrics(trades: list[dict]) -> dict:
-    active = [t for t in trades if t["exit_reason"] != "no_entry"]
-    if not active:
+    m = core_metrics(trades)
+    if not m:
         return {}
-
-    pnls      = [float(t["net_pnl"]) for t in active]
-    credits   = [float(t["max_premium_collected"]) for t in active if t.get("max_premium_collected")]
-    n         = len(pnls)
-    wins      = sum(1 for p in pnls if p > 0)
-    sl_trades = [t for t in active if t["exit_reason"] == "stop_loss"]
-    pt_trades = [t for t in active if t["exit_reason"] == "profit_target"]
-    eod_trades= [t for t in active if t["exit_reason"] == "eod"]
-
-    total = sum(pnls)
-    mean  = total / n
-    var   = sum((p - mean) ** 2 for p in pnls) / n
-    dvar  = sum(p * p for p in pnls if p < 0) / n
-    std   = math.sqrt(var)  if var  > 0 else 0
-    dstd  = math.sqrt(dvar) if dvar > 0 else 0
-    sharpe  = (52 ** 0.5) * mean / std  if std  > 0 else 0
-    sortino = (52 ** 0.5) * mean / dstd if dstd > 0 else 0
-
-    peak, cum, max_dd = 0.0, 0.0, 0.0
-    for p in pnls:
-        cum += p
-        if cum >= peak:
-            peak = cum
-        dd = cum - peak
-        if dd < max_dd:
-            max_dd = dd
-
-    avg_credit = sum(credits) / len(credits) if credits else 0
-
-    return {
-        "n":          n,
-        "ev":         mean,
-        "total_pnl":  total,
-        "win_rate":   wins / n,
-        "sl_pct":     len(sl_trades) / n,
-        "pt_pct":     len(pt_trades) / n,
-        "eod_pct":    len(eod_trades) / n,
-        "avg_credit": avg_credit,
-        "sharpe":     sharpe,
-        "sortino":    sortino,
-        "max_dd":     max_dd,
-    }
+    active     = [t for t in trades if t["exit_reason"] != "no_entry"]
+    sl_trades  = [t for t in active if t["exit_reason"] == "stop_loss"]
+    pt_trades  = [t for t in active if t["exit_reason"] == "profit_target"]
+    eod_trades = [t for t in active if t["exit_reason"] == "eod"]
+    credits    = [float(t["max_premium"]) for t in active
+                  if t.get("max_premium") and t["max_premium"]]
+    m["sl_pct"]     = len(sl_trades)  / m["n"]
+    m["pt_pct"]     = len(pt_trades)  / m["n"]
+    m["eod_pct"]    = len(eod_trades) / m["n"]
+    m["avg_credit"] = sum(credits) / len(credits) if credits else 0
+    return m
 
 
 def print_table(title: str, rows: list[tuple[str, dict]]) -> None:
@@ -122,17 +85,7 @@ def main():
         print("Run ./scripts/sweep_slippage.sh first.")
         sys.exit(1)
 
-    found = []
-    for tag in SLIP_ORDER:
-        p = SWEEP_DIR / tag / "trades.csv"
-        if p.exists():
-            found.append((tag, p))
-    for d in sorted(SWEEP_DIR.iterdir()):
-        if d.is_dir() and d.name not in SLIP_ORDER:
-            p = d / "trades.csv"
-            if p.exists():
-                found.append((d.name, p))
-
+    found = discover_runs(SWEEP_DIR, SLIP_ORDER)
     if not found:
         print(f"No trades.csv files found under {SWEEP_DIR}")
         sys.exit(1)

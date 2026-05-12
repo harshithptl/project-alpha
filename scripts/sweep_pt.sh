@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
 # Sweep profit_target_pct for 0DTE iron butterfly.
-# Fixed: 5-delta wings, VIX [15,27], SL=+30%.
+# Fixed: 5-delta wings, VIX [15,27], SL=+100%.
 # Usage: ./scripts/sweep_pt.sh
 
 set -euo pipefail
+# shellcheck source=lib/base_config.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/base_config.sh"
 
-BINARY="./build/alpha-ingest"
-TRUEDATA="data/trueData"
-SPOT="data/spot"
-FROM="2020-01-02"
-TO="2026-04-30"
 WING=0
 EXIT_TIME="14:00"
 VIX_CAP=27

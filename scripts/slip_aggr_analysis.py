@@ -12,9 +12,8 @@ Usage:
 """
 
 import sys
-import csv
-import math
 from pathlib import Path
+from lib.metrics import load_trades, discover_runs, core_metrics
 
 SWEEP_DIR = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("data/backtest/sweep_slip_aggr")
 
@@ -29,38 +28,14 @@ TAG_LABELS = {
 }
 
 
-def load(path: Path) -> list[dict]:
-    with open(path) as f:
-        return list(csv.DictReader(f))
-
-
 def metrics(trades: list[dict]) -> dict:
-    active = [t for t in trades if t["exit_reason"] != "no_entry"]
-    if not active:
+    m = core_metrics(trades)
+    if not m:
         return {}
-    pnls   = [float(t["net_pnl"]) for t in active]
-    n      = len(pnls)
-    wins   = sum(1 for p in pnls if p > 0)
-    sl_n   = sum(1 for t in active if t["exit_reason"] == "stop_loss")
-    ks_n   = sum(1 for t in active if t["exit_reason"] == "kill_switch")
-    total  = sum(pnls)
-    mean   = total / n
-    var    = sum((p - mean) ** 2 for p in pnls) / n
-    dvar   = sum(p * p for p in pnls if p < 0) / n
-    std    = math.sqrt(var)  if var  > 0 else 0.0
-    dstd   = math.sqrt(dvar) if dvar > 0 else 0.0
-    sharpe  = math.sqrt(52) * mean / std  if std  > 0 else 0.0
-    sortino = math.sqrt(52) * mean / dstd if dstd > 0 else 0.0
-    peak = cum = mdd = 0.0
-    for p in pnls:
-        cum += p
-        peak = max(peak, cum)
-        mdd  = min(mdd, cum - peak)
-    return {
-        "n": n, "wins": wins, "sl_n": sl_n, "ks_n": ks_n,
-        "total": total, "ev": mean,
-        "sharpe": sharpe, "sortino": sortino, "mdd": mdd,
-    }
+    active   = [t for t in trades if t["exit_reason"] != "no_entry"]
+    m["sl_n"] = sum(1 for t in active if t["exit_reason"] == "stop_loss")
+    m["ks_n"] = sum(1 for t in active if t["exit_reason"] == "kill_switch")
+    return m
 
 
 def main():
@@ -69,20 +44,12 @@ def main():
         print("Run ./scripts/sweep_slip_aggr.sh first.")
         sys.exit(1)
 
-    rows = []
-    for tag in TAG_ORDER:
-        p = SWEEP_DIR / tag / "trades.csv"
-        if p.exists():
-            rows.append((tag, load(p)))
-    for d in sorted(SWEEP_DIR.iterdir()):
-        if d.is_dir() and d.name not in TAG_ORDER:
-            p = d / "trades.csv"
-            if p.exists():
-                rows.append((d.name, load(p)))
-
-    if not rows:
+    found = discover_runs(SWEEP_DIR, TAG_ORDER)
+    if not found:
         print(f"No trades.csv files under {SWEEP_DIR}")
         sys.exit(1)
+
+    computed = [(tag, metrics(load_trades(path))) for tag, path in found]
 
     baseline_sharpe = None
     baseline_pnl    = None
@@ -95,22 +62,21 @@ def main():
           f"{'Sharpe':>7} {'Sortino':>8} {'MaxDD':>10}  {'vs baseline'}")
     print("  " + "-" * 76)
 
-    for tag, trades in rows:
+    for tag, m in computed:
         label = TAG_LABELS.get(tag, tag)
-        m     = metrics(trades)
         if not m:
             print(f"  {label:<22}  (no trades)")
             continue
         if baseline_sharpe is None:
             baseline_sharpe = m["sharpe"]
-            baseline_pnl    = m["total"]
-        sharpe_delta = m["sharpe"] - baseline_sharpe
-        pnl_delta    = m["total"]  - baseline_pnl
-        delta_str    = f"Sharpe {sharpe_delta:+.2f}  P&L ₹{pnl_delta:+,.0f}"
+            baseline_pnl    = m["total_pnl"]
+        ds        = m["sharpe"]    - baseline_sharpe
+        dp        = m["total_pnl"] - baseline_pnl
+        delta_str = f"Sharpe {ds:+.2f}  P&L ₹{dp:+,.0f}"
         print(f"  {label:<22} {m['n']:>4} {m['sl_n']+m['ks_n']:>5} "
-              f"{m['ev']:>7.0f} ₹{m['total']:>10,.0f} "
+              f"{m['ev']:>7.0f} ₹{m['total_pnl']:>10,.0f} "
               f"{m['sharpe']:>7.2f} {m['sortino']:>8.2f} "
-              f"₹{m['mdd']:>9,.0f}  {delta_str}")
+              f"₹{m['max_dd']:>9,.0f}  {delta_str}")
 
     print("  " + "-" * 76)
     print()
@@ -122,12 +88,11 @@ def main():
     print("  With 3 SL exits over 6 years, incremental slippage cost per extra ₹1/unit:")
     print("  (rough: 3 exits × 2 legs × avg_lots × ₹1 extra)")
 
-    # Estimate avg lot size on SL exits
-    for tag, trades in rows:
-        sl_trades = [t for t in trades
-                     if t["exit_reason"] in ("stop_loss", "kill_switch")]
+    for tag, path in found:
+        trades    = load_trades(path)
+        sl_trades = [t for t in trades if t["exit_reason"] in ("stop_loss", "kill_switch")]
         if sl_trades:
-            avg_ls = sum(int(t["lot_size"]) for t in sl_trades) / len(sl_trades)
+            avg_ls        = sum(int(t["lot_size"]) for t in sl_trades) / len(sl_trades)
             cost_per_rupee = len(sl_trades) * 2 * avg_ls
             print(f"  ≈ {len(sl_trades)} exits × 2 legs × {avg_ls:.0f} lots = "
                   f"₹{cost_per_rupee:,.0f} per ₹1 of extra aggressive slippage")

@@ -24,6 +24,7 @@ import csv
 import math
 from collections import defaultdict
 from pathlib import Path
+from lib.metrics import max_drawdown
 
 TRADES_PATH = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("data/backtest/final_v2/trades.csv")
 
@@ -58,6 +59,8 @@ def sharpe(pnls: list[float], periods_per_year: int = 52) -> float:
     var  = sum((p - mean) ** 2 for p in pnls) / n
     std  = math.sqrt(var)
     return math.sqrt(periods_per_year) * mean / std if std > 0 else 0.0
+
+
 
 
 def main():
@@ -166,8 +169,7 @@ def main():
     print("  True alpha = strategy_ROI - liquid_fund_rate on full account.")
 
     # ── Drawdown adequacy ──────────────────────────────────────────────────
-    # Use actual max drawdown from summary
-    mdd = 10748.80
+    mdd = abs(max_drawdown(pnls)[0])
     print()
     print("  DRAWDOWN BUFFER CHECK")
     print("  " + "-" * 62)

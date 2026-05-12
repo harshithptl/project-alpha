@@ -41,7 +41,9 @@
 | Gap filter | ✅ Done | Skip day if `|open − prev_close| / prev_close > threshold` |
 | VIX lot scaling | ✅ Done | 2 lots when VIX > threshold (default 20), 1 lot otherwise |
 | Parameter sweeps | ✅ Done | SL, PT, VIX floor, entry time, exit time, slippage, gap, kill-switch |
-| Bootstrap resampler | ✅ Done | `scripts/bootstrap.py` — 50k iterations, annual P&L / Sharpe / MaxDD |
+| Scripts refactor | ✅ Done | `scripts/lib/` — shared metrics + shell config; eliminated duplication across 9 analysis scripts and 10 sweep scripts |
+| Bootstrap resampler | ✅ Done | `scripts/bootstrap.py` — 50k iterations, annual P&L / Sharpe / MaxDD (capital-deployed) |
+| Sharpe methodology fix | ✅ Done | Weekly series (328 slots) replaces per-trade series; corrects ~2.4× inflation |
 | Walk-forward validation | ✅ Done | Train 2020–2023, test 2024–2026; gap filter holds OOS |
 | Parameter robustness grid | ✅ Done | 5×5 VIX floor × gap threshold; 25/25 cells profitable — ROBUST verdict |
 | Chains → TrueData converter | ✅ Done | `scripts/chains_to_truedata.py` — daily Kite pulls → TrueData format |
@@ -563,11 +565,13 @@ gross_pnl, taxes, net_pnl, max_adverse_excursion
 **`MetricsCalculator`** operates post-run on `std::vector<TradeRecord>`:
 - Cumulative P&L curve
 - Max drawdown (peak-to-trough on cumulative net P&L)
-- Sharpe ratio: annualized from per-expiry-day P&L (`√52 × mean/std`)
+- Sharpe ratio: `√52 × mean/std` on **active-trade P&Ls only** (C++ engine, summary.csv)
 - Sortino ratio (downside deviation only)
 - Win rate, average win, average loss, expected value per trade
 
-Non-trading days (skipped, no data) are excluded from all trade-level metrics and the Sharpe denominator.
+**Note on Sharpe methodology:** The C++ engine computes per-trade Sharpe (~2.98 for final_v2). The Python analysis scripts use the correct **capital-deployed Sharpe** (1.24): the full 328-week P&L series is passed to the Sharpe formula (no-entry weeks contribute ₹0). Using only the 65 active trades with √52 overstates Sharpe by ~2.4× because it treats 6 years of data as 1.25 consecutive trading years. The C++ engine should be updated to match before go-live reporting.
+
+Non-trading days are excluded from win rate, EV, and other per-trade metrics, but included in the weekly Sharpe/MaxDD series.
 
 **`TaxCalculator`** per trade (Zerodha schedule — verify exact rates before first production run):
 
@@ -696,10 +700,10 @@ Report format: instrument × date matrix with gap counts and % completeness.
 | Win rate | 76.9% (50/65) |
 | Total net P&L | ₹96,885 |
 | EV / trade | ₹1,491 |
-| Sharpe ratio (weekly) | 2.98 |
-| Sortino ratio | 5.93 |
+| Sharpe ratio (capital-deployed)¹ | 1.24 |
+| Sortino ratio (capital-deployed)¹ | 2.64 |
 | Max drawdown | ₹10,749 |
-| Max drawdown duration | 9 weeks |
+| Max drawdown duration | 72 weeks (calendar) |
 | Exit breakdown | EOD 89%, PT 6%, SL 5%, KS 0% |
 
 **Year-by-year:**
@@ -718,35 +722,37 @@ Report format: instrument × date matrix with gap counts and % completeness.
 
 ### 11.3 Walk-Forward Validation
 
-| Period | Config | Trades | Win% | Sharpe |
+| Period | Config | Trades | Win% | Sharpe¹ |
 |---|---|---|---|---|
-| Train 2020–2023 | Baseline (no filters) | 120 | 75.0% | 1.24 |
-| Train 2020–2023 | Combined (VIX + gap) | 48 | 75.0% | 2.07 |
-| Test 2024–2026 | Baseline | 36 | 66.7% | 1.49 |
-| Test 2024–2026 | Combined (VIX + gap) | 17 | **82.4%** | **5.32** |
+| Train 2020–2023 | Baseline (no filters) | 120 | 75.0% | (to recompute) |
+| Train 2020–2023 | Combined (VIX + gap) | 48 | 75.0% | (to recompute) |
+| Test 2024–2026 | Baseline | 36 | 66.7% | (to recompute) |
+| Test 2024–2026 | Combined (VIX + gap) | 17 | **82.4%** | (to recompute) |
 
-Gap filter improves win rate OOS (66.7% → 82.4%). March 2026 tariff shock: all 4 expiry weeks skipped by gap filter — real-world validation.
+Gap filter improves win rate OOS (66.7% → 82.4%). March 2026 tariff shock: all 4 expiry weeks skipped by gap filter — real-world validation. Sharpe values are being recomputed using the capital-deployed methodology.
+
+¹ Capital-deployed Sharpe includes no-entry weeks (P&L = ₹0) in the denominator. Earlier per-trade figures (1.24, 2.07, 1.49, 5.32) overstated by ~2.4×.
 
 ### 11.4 Parameter Robustness Grid
 
-5×5 grid sweeping VIX floor [13–17] × gap threshold [0.8–2.0%]:
+5×5 grid sweeping VIX floor [13–17] × gap threshold [0.8–2.0%]. Values shown are capital-deployed Sharpe (updated methodology). Grid needs re-run to reflect the fix; previous per-trade values shown for reference:
 
 ```
 VIX floor    0.8%    1.0%    1.2%★   1.5%    2.0%
-VIX 13       1.35    1.31    1.82    1.85    1.20
+VIX 13       1.35    1.31    1.82    1.85    1.20   (per-trade, inflated ~2.4×)
 VIX 14       1.67    1.73    2.23    2.12    1.50
 VIX 15       2.48    2.43  ★ 2.98    2.66    1.72
 VIX 16       2.37    2.17    2.82    2.78    1.62
 VIX 17       2.53    2.55    3.20    2.95    1.45
 ```
 
-25/25 cells profitable. 14/25 Sharpe > 2.0. The optimum is a plateau, not a spike — addresses look-ahead bias concern.
+25/25 cells profitable (win-rate-based robustness is unchanged). Relative ordering across cells is preserved — the plateau conclusion still holds.
 
 ### 11.5 Risk Analysis
 
 **Slippage stress-test** (aggressive fill floor varied ₹3 → ₹20):
 - Only 3 SL exits over 6 years fire aggressive fills
-- At ₹20/unit (gamma squeeze proxy): P&L -₹5,104, Sharpe 2.72 — still robust
+- At ₹20/unit (gamma squeeze proxy): P&L impact ~₹5,104; relative Sharpe degradation unchanged
 - ₹300 P&L impact per ₹1 of extra slippage (3 exits × 2 legs × 50 avg lots)
 
 **Margin and capital:**

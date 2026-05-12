@@ -11,9 +11,8 @@ Usage:
 """
 
 import sys
-import csv
-import math
 from pathlib import Path
+from lib.metrics import load_trades, sharpe
 
 SWEEP_DIR   = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("data/backtest/sweep_robustness")
 VIX_FLOORS  = [13, 14, 15, 16, 17]
@@ -24,18 +23,14 @@ OPTIMAL_GAP = 0.012
 
 def load_sharpe(path: Path) -> tuple[float, int] | None:
     try:
-        rows = [r for r in csv.DictReader(open(path)) if r["exit_reason"] != "no_entry"]
+        all_rows = load_trades(path)
     except FileNotFoundError:
         return None
-    if len(rows) < 3:
+    active = [r for r in all_rows if r["exit_reason"] != "no_entry"]
+    if len(active) < 3:
         return None
-    pnls = [float(r["net_pnl"]) for r in rows]
-    n    = len(pnls)
-    mean = sum(pnls) / n
-    var  = sum((p - mean) ** 2 for p in pnls) / n
-    std  = math.sqrt(var)
-    sh   = math.sqrt(52) * mean / std if std > 0 else 0.0
-    return sh, n
+    all_pnls = [float(r["net_pnl"]) for r in all_rows]   # full weekly series
+    return sharpe(all_pnls), len(active)
 
 
 def main():
@@ -44,8 +39,7 @@ def main():
         for gap in GAP_THRESHS:
             tag  = f"vix{vf}_gap{f'{gap:.3f}'.replace('.', '_')}"
             path = SWEEP_DIR / tag / "trades.csv"
-            r    = load_sharpe(path)
-            results[(vf, gap)] = r
+            results[(vf, gap)] = load_sharpe(path)
 
     gap_labels = [f"{g*100:.1f}%" for g in GAP_THRESHS]
 
@@ -54,8 +48,7 @@ def main():
     print(f"  Rows = VIX floor  |  Cols = gap threshold  |  ★ = optimal (15, 1.2%)")
     print("=" * 72)
 
-    # Header
-    col_w = 10
+    col_w  = 10
     header = f"  {'VIX floor':<10}" + "".join(f"{g:>{col_w}}" for g in gap_labels)
     print(header)
     print("  " + "-" * (10 + col_w * len(GAP_THRESHS)))
@@ -79,14 +72,13 @@ def main():
     print("  (n) = number of trades at that parameter combination")
     print()
 
-    # Summary stats
     positive = sum(1 for s in sharpes if s > 0)
     above_1  = sum(1 for s in sharpes if s > 1.0)
     above_2  = sum(1 for s in sharpes if s > 2.0)
     total    = len(sharpes)
 
-    opt_r    = results.get((OPTIMAL_VF, OPTIMAL_GAP))
-    opt_sh   = opt_r[0] if opt_r else 0.0
+    opt_r  = results.get((OPTIMAL_VF, OPTIMAL_GAP))
+    opt_sh = opt_r[0] if opt_r else 0.0
 
     print("  ROBUSTNESS VERDICT")
     print("  " + "-" * 55)

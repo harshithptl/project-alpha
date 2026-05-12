@@ -5,26 +5,8 @@
 # Usage: ./scripts/sweep_robustness.sh
 
 set -euo pipefail
-
-BINARY="./build/alpha-ingest"
-TRUEDATA="data/trueData"
-SPOT="data/spot"
-FROM="2020-01-02"
-TO="2026-04-30"
-WING=0
-SL=1.00
-SLIP=0.005
-EXIT_TIME="14:00"
-VIX_CAP=27
-DELTA=0
-PT=0.70
-PE_EXTRA=0
-ENTRY="9:30"
-MIN_SLIP_PASSIVE=0.75
-MIN_SLIP_AGGR=3.00
-KS=10000
-MIN_CREDIT=0
-VIX_LOT_SCALE=20
+# shellcheck source=lib/final_v2_config.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/final_v2_config.sh"
 
 VIX_FLOORS=(13 14 15 16 17)
 GAP_THRESHOLDS=(0.008 0.010 0.012 0.015 0.020)

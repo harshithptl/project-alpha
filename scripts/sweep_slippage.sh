@@ -5,12 +5,9 @@
 # Usage: ./scripts/sweep_slippage.sh
 
 set -euo pipefail
+# shellcheck source=lib/base_config.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/base_config.sh"
 
-BINARY="./build/alpha-ingest"
-TRUEDATA="data/trueData"
-SPOT="data/spot"
-FROM="2020-01-02"
-TO="2026-04-30"
 WING=0
 EXIT_TIME="14:00"
 VIX_CAP=27
@@ -23,7 +20,6 @@ PE_EXTRA=0
 ENTRY="9:30"
 MIN_SLIP_AGGR=3.00
 
-# Passive floor: how well can we get filled on entry/EOD/PT exits?
 PASSIVE_VALUES=(0 0.50 0.75 1.00 1.50 2.00)
 
 echo "=== Passive slip floor sweep (aggr=₹${MIN_SLIP_AGGR}, rate=${SLIP}, SL=${SL}, PT=${PT}): ${PASSIVE_VALUES[*]} ==="

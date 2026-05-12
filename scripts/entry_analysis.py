@@ -11,12 +11,10 @@ Usage:
 """
 
 import sys
-import csv
-import math
 from pathlib import Path
+from lib.metrics import load_trades, discover_runs, core_metrics, TRAIN_CUTOFF
 
 SWEEP_DIR = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("data/backtest/sweep_entry")
-TRAIN_CUTOFF = "2023-01-01"
 
 ENTRY_ORDER  = ["entry_9_30", "entry_10_00", "entry_10_15", "entry_10_30", "entry_11_00"]
 ENTRY_LABELS = {
@@ -28,55 +26,20 @@ ENTRY_LABELS = {
 }
 
 
-def load_trades(path: Path) -> list[dict]:
-    with open(path) as f:
-        return list(csv.DictReader(f))
-
-
 def metrics(trades: list[dict]) -> dict:
-    active = [t for t in trades if t["exit_reason"] != "no_entry"]
-    if not active:
+    m = core_metrics(trades)
+    if not m:
         return {}
-
-    pnls      = [float(t["net_pnl"]) for t in active]
-    prems     = [float(t["max_premium"]) for t in active]
-    n         = len(pnls)
-    wins      = sum(1 for p in pnls if p > 0)
+    active    = [t for t in trades if t["exit_reason"] != "no_entry"]
     sl_trades = [t for t in active if t["exit_reason"] == "stop_loss"]
     pt_trades = [t for t in active if t["exit_reason"] == "profit_target"]
-
-    total = sum(pnls)
-    mean  = total / n
-    var   = sum((p - mean) ** 2 for p in pnls) / n
-    dvar  = sum(p * p for p in pnls if p < 0) / n
-    std   = math.sqrt(var)  if var  > 0 else 0
-    dstd  = math.sqrt(dvar) if dvar > 0 else 0
-    sharpe  = (52 ** 0.5) * mean / std  if std  > 0 else 0
-    sortino = (52 ** 0.5) * mean / dstd if dstd > 0 else 0
-
-    peak, cum, max_dd = 0.0, 0.0, 0.0
-    for p in pnls:
-        cum += p
-        if cum >= peak:
-            peak = cum
-        dd = cum - peak
-        if dd < max_dd:
-            max_dd = dd
-
-    return {
-        "n":          n,
-        "ev":         mean,
-        "total_pnl":  total,
-        "win_rate":   wins / n,
-        "sl_count":   len(sl_trades),
-        "sl_rate":    len(sl_trades) / n,
-        "pt_count":   len(pt_trades),
-        "pt_rate":    len(pt_trades) / n,
-        "avg_credit": sum(prems) / n,
-        "sharpe":     sharpe,
-        "sortino":    sortino,
-        "max_dd":     max_dd,
-    }
+    prems     = [float(t["max_premium"]) for t in active]
+    m["sl_count"]   = len(sl_trades)
+    m["sl_rate"]    = len(sl_trades) / m["n"]
+    m["pt_count"]   = len(pt_trades)
+    m["pt_rate"]    = len(pt_trades) / m["n"]
+    m["avg_credit"] = sum(prems) / m["n"]
+    return m
 
 
 def print_table(title: str, rows: list[tuple[str, dict]]) -> None:
@@ -119,17 +82,7 @@ def main():
         print("Run ./scripts/sweep_entry.sh first.")
         sys.exit(1)
 
-    found = []
-    for tag in ENTRY_ORDER:
-        p = SWEEP_DIR / tag / "trades.csv"
-        if p.exists():
-            found.append((tag, p))
-    for d in sorted(SWEEP_DIR.iterdir()):
-        if d.is_dir() and d.name not in ENTRY_ORDER:
-            p = d / "trades.csv"
-            if p.exists():
-                found.append((d.name, p))
-
+    found = discover_runs(SWEEP_DIR, ENTRY_ORDER)
     if not found:
         print(f"No trades.csv files found under {SWEEP_DIR}")
         sys.exit(1)
