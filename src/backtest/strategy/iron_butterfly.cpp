@@ -89,6 +89,8 @@ void IronButterfly::on_day_start(const DayContext& ctx) {
     last_bar_.reset();
     entered_  = false;
     skip_day_ = false;
+    n_lots_   = (cfg_.vix_lot_scale_threshold > 0.0f && ctx.vix_open > cfg_.vix_lot_scale_threshold)
+                ? 2 : 1;
 
     // Compute UTC timestamps for entry/exit gates from IST wall-clock config
     auto ist_midnight_utc = sys_seconds{sys_days{ctx.date}} - tz::kISTOffset;
@@ -121,6 +123,21 @@ void IronButterfly::on_day_start(const DayContext& ctx) {
                       ctx.vix_open, cfg_.vix_floor, cfg_.vix_abs_cap);
     }
 
+    // Gap filter — skip trending/gap days where straddle has immediate directional bias
+    if (cfg_.max_open_gap_pct > 0.0f
+            && ctx.spot_prev_close > 0.0f && ctx.spot_open > 0.0f) {
+        const float gap = std::abs(ctx.spot_open - ctx.spot_prev_close) / ctx.spot_prev_close;
+        if (gap > cfg_.max_open_gap_pct) {
+            spdlog::info("IronButterfly: skip {} — gap {:.2f}% > max {:.2f}%",
+                         std::format("{:%Y-%m-%d}", ctx.date),
+                         gap * 100.0f, cfg_.max_open_gap_pct * 100.0f);
+            skip_day_ = true;
+            return;
+        }
+        spdlog::debug("IronButterfly: gap ok {} — {:.2f}%",
+                      std::format("{:%Y-%m-%d}", ctx.date), gap * 100.0f);
+    }
+
 }
 
 void IronButterfly::on_bar(const BarEvent& bar, Portfolio& port,
@@ -134,11 +151,16 @@ void IronButterfly::on_bar(const BarEvent& bar, Portfolio& port,
             close_at(bar, port, sim, ExitReason::eod);
             return;
         }
+        if (cfg_.kill_switch_loss > 0.0f) {
+            check_kill_switch(bar, port, sim);
+            if (!port.has_open_trade()) return;
+        }
         if (cfg_.profit_target_pct > 0.0f) {
             check_profit_target(bar, port, sim);
             if (!port.has_open_trade()) return;
         }
-        check_stop_loss(bar, port, sim);
+        if (cfg_.stop_loss_pct > 0.0f)
+            check_stop_loss(bar, port, sim);
     } else if (!entered_ && bar.timestamp_ms >= entry_ts_ms_) {
         try_enter(bar, port, sim);
     }
@@ -163,34 +185,53 @@ void IronButterfly::try_enter(const BarEvent& bar, Portfolio& port,
         wing = delta_wing_offset(spot, vix_open_, std::max(0.25f, hours_left), cfg_.delta_target);
     }
 
-    const float pe_wing = wing + static_cast<float>(cfg_.pe_wing_extra);
+    const bool straddle = (cfg_.delta_target <= 0.0f);
 
-    const auto* sc = bar.chain_bar(atm,         OT::CE);
-    const auto* sp = bar.chain_bar(atm,         OT::PE);
-    const auto* bc = bar.chain_bar(atm + wing,  OT::CE);
-    const auto* bp = bar.chain_bar(atm - pe_wing, OT::PE);
-
-    if (!sc || !sp || !bc || !bp) {
-        spdlog::debug("IronButterfly: no chain bar at ts={} atm={:.0f} (sc={} sp={} bc={} bp={})",
-                      bar.timestamp_ms, atm, sc!=nullptr, sp!=nullptr, bc!=nullptr, bp!=nullptr);
+    const auto* sc = bar.chain_bar(atm, OT::CE);
+    const auto* sp = bar.chain_bar(atm, OT::PE);
+    if (!sc || !sp) {
+        spdlog::debug("IronButterfly: no ATM chain bar at ts={} atm={:.0f}", bar.timestamp_ms, atm);
         return;
     }
 
-    const int32_t ls = lot_size_;
+    const int32_t ls = lot_size_ * n_lots_;
     Trade t;
     t.expiry      = date_;
     t.atm_strike  = atm;
-    t.wing_width  = static_cast<int32_t>(wing);  // CE-side offset; PE = wing + pe_wing_extra
     t.lot_size    = ls;
     t.exit_reason = ExitReason::eod;
 
-    // [0] sell ATM CE, [1] sell ATM PE, [2] buy wing CE, [3] buy wing PE
-    t.legs[0] = { atm,          OT::CE, -1, sim.fill_price(sc->close, -1), 0.0f, bar.timestamp_ms, 0, ls };
-    t.legs[1] = { atm,          OT::PE, -1, sim.fill_price(sp->close, -1), 0.0f, bar.timestamp_ms, 0, ls };
-    t.legs[2] = { atm + wing,   OT::CE, +1, sim.fill_price(bc->close, +1), 0.0f, bar.timestamp_ms, 0, ls };
-    t.legs[3] = { atm - pe_wing, OT::PE, +1, sim.fill_price(bp->close, +1), 0.0f, bar.timestamp_ms, 0, ls };
+    if (straddle) {
+        // [0] sell ATM CE, [1] sell ATM PE, [2][3] inactive (qty=0)
+        t.wing_width = 0;
+        t.legs[0] = { atm, OT::CE, -1, sim.fill_price(sc->close, -1), 0.0f, bar.timestamp_ms, 0, ls };
+        t.legs[1] = { atm, OT::PE, -1, sim.fill_price(sp->close, -1), 0.0f, bar.timestamp_ms, 0, ls };
+        t.legs[2] = { atm, OT::CE,  0, 0.0f, 0.0f, bar.timestamp_ms, 0, ls };
+        t.legs[3] = { atm, OT::PE,  0, 0.0f, 0.0f, bar.timestamp_ms, 0, ls };
+    } else {
+        const float pe_wing = wing + static_cast<float>(cfg_.pe_wing_extra);
+        const auto* bc = bar.chain_bar(atm + wing,    OT::CE);
+        const auto* bp = bar.chain_bar(atm - pe_wing, OT::PE);
+        if (!bc || !bp) {
+            spdlog::debug("IronButterfly: no wing chain bar at ts={} atm={:.0f} (bc={} bp={})",
+                          bar.timestamp_ms, atm, bc!=nullptr, bp!=nullptr);
+            return;
+        }
+        t.wing_width = static_cast<int32_t>(wing);
+        t.legs[0] = { atm,           OT::CE, -1, sim.fill_price(sc->close, -1), 0.0f, bar.timestamp_ms, 0, ls };
+        t.legs[1] = { atm,           OT::PE, -1, sim.fill_price(sp->close, -1), 0.0f, bar.timestamp_ms, 0, ls };
+        t.legs[2] = { atm + wing,    OT::CE, +1, sim.fill_price(bc->close, +1), 0.0f, bar.timestamp_ms, 0, ls };
+        t.legs[3] = { atm - pe_wing, OT::PE, +1, sim.fill_price(bp->close, +1), 0.0f, bar.timestamp_ms, 0, ls };
+    }
 
     const float net_credit = t.max_premium_collected();
+
+    if (cfg_.min_entry_credit > 0.0f && net_credit < cfg_.min_entry_credit) {
+        spdlog::debug("IronButterfly: skip entry ts={} — credit={:.2f} < min={:.2f}",
+                      bar.timestamp_ms, net_credit, cfg_.min_entry_credit);
+        return;
+    }
+
     const float sigma      = vix_open_ / 100.0f;
     const float T_entry = std::max(0.25f, hours_left) / kTradingHoursPerYear;
     const float sigT    = sigma * std::sqrt(T_entry);
@@ -232,6 +273,26 @@ void IronButterfly::check_profit_target(const BarEvent& bar, Portfolio& port,
     }
 }
 
+void IronButterfly::check_kill_switch(const BarEvent& bar, Portfolio& port,
+                                      const ExecutionSimulator& sim) {
+    const auto& trade = port.current_trade();
+
+    std::array<float, 4> marks;
+    for (int i = 0; i < 4; ++i) {
+        const auto* rb = bar.latest_chain_bar(trade.legs[i].strike, trade.legs[i].type);
+        marks[i] = rb ? rb->close : trade.legs[i].entry_price;
+    }
+
+    const float upnl = trade.unrealized_pnl(marks);
+    spdlog::debug("IronButterfly: KS check ts={} upnl={:.2f} threshold={:.2f}",
+                  bar.timestamp_ms, upnl, -cfg_.kill_switch_loss);
+    if (upnl < -cfg_.kill_switch_loss) {
+        spdlog::info("IronButterfly: KILL_SWITCH triggered ts={} upnl={:.2f} threshold=₹{:.0f}",
+                     bar.timestamp_ms, upnl, cfg_.kill_switch_loss);
+        close_at(bar, port, sim, ExitReason::kill_switch);
+    }
+}
+
 void IronButterfly::check_stop_loss(const BarEvent& bar, Portfolio& port,
                                     const ExecutionSimulator& sim) {
     const auto& trade = port.current_trade();
@@ -241,6 +302,7 @@ void IronButterfly::check_stop_loss(const BarEvent& bar, Portfolio& port,
     // Measured on per-unit prices; lot_size is uniform across legs and cancels.
     float total_entry = 0.0f, total_current = 0.0f;
     for (int i = 0; i < 4; ++i) {
+        if (trade.legs[i].qty_lots == 0) continue;
         const auto* rb = bar.latest_chain_bar(trade.legs[i].strike, trade.legs[i].type);
         const float mark = rb ? rb->close : trade.legs[i].entry_price;
         total_entry   += trade.legs[i].entry_price;
@@ -261,18 +323,24 @@ void IronButterfly::close_at(const BarEvent& bar, Portfolio& port,
     auto& trade       = port.current_trade();
     trade.exit_reason = reason;
 
+    // SL and kill-switch exits are urgent (market/aggressive order); others are passive/limit.
+    const bool aggressive = (reason == ExitReason::stop_loss || reason == ExitReason::kill_switch);
     for (auto& leg : trade.legs) {
+        if (leg.qty_lots == 0) continue;
         const auto* rb    = bar.latest_chain_bar(leg.strike, leg.type);
         if (!rb) spdlog::warn("IronButterfly: no LOCF for strike={:.0f} {} at exit — using entry price (P&L understated)",
                               leg.strike, leg.type == truedata::OptionType::CE ? "CE" : "PE");
         const float quote = rb ? rb->close : leg.entry_price;
-        leg.exit_price = sim.fill_price(quote, -leg.qty_lots);
+        leg.exit_price = sim.fill_price(quote, -leg.qty_lots, aggressive);
         leg.exit_ts_ms = bar.timestamp_ms;
     }
 
-    spdlog::debug("IronButterfly: CLOSE reason={} gross_pnl={:.2f}",
-                  reason == ExitReason::eod ? "eod" : "stop_loss",
-                  trade.gross_pnl());
+    const char* reason_str = reason == ExitReason::eod          ? "eod"
+                           : reason == ExitReason::stop_loss    ? "stop_loss"
+                           : reason == ExitReason::kill_switch  ? "kill_switch"
+                           : reason == ExitReason::profit_target ? "profit_target"
+                           : "unknown";
+    spdlog::debug("IronButterfly: CLOSE reason={} gross_pnl={:.2f}", reason_str, trade.gross_pnl());
     port.close_current_trade();
 }
 

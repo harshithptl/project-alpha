@@ -42,7 +42,8 @@ BacktestRunner::run(const RunnerConfig& cfg, IStrategy& strategy) {
     std::vector<TradeRecord> records;
     records.reserve(expiry_days.size());
 
-    int skipped = 0;
+    int   skipped         = 0;
+    float prev_spot_close = 0.0f;
 
     for (const auto& expiry : expiry_days) {
         // Skip days with no spot data (holidays already excluded by expiry_calendar,
@@ -62,15 +63,18 @@ BacktestRunner::run(const RunnerConfig& cfg, IStrategy& strategy) {
             continue;
         }
 
-        const auto   spot_bars = spot.bars_for(expiry);
-        const int32_t lot_size = nifty_lot_size_on(expiry);
+        const auto    spot_bars = spot.bars_for(expiry);
+        const int32_t lot_size  = nifty_lot_size_on(expiry);
+        const float   spot_open = spot_bars.empty() ? 0.0f : spot_bars.front().open;
         DayContext ctx{expiry, lot_size, *chain_opt, spot_bars,
                        vix ? vix->daily_open(expiry)   : 0.0f,
                        vix ? vix->pct80_20d(expiry)    : 0.0f,
-                       vix ? vix->iv_rank_252d(expiry) : 0.0f};
+                       vix ? vix->iv_rank_252d(expiry) : 0.0f,
+                       spot_open,
+                       prev_spot_close};
 
         Portfolio          port;
-        ExecutionSimulator sim{cfg.slippage_rate};
+        ExecutionSimulator sim{cfg.slippage_rate, cfg.min_slip_passive, cfg.min_slip_aggr};
 
         strategy.on_day_start(ctx);
 
@@ -137,6 +141,7 @@ BacktestRunner::run(const RunnerConfig& cfg, IStrategy& strategy) {
                              rec.max_adverse_excursion, reason_str);
             }
         }
+        if (!spot_bars.empty()) prev_spot_close = spot_bars.back().close;
         port.clear_closed();
     }
 

@@ -158,10 +158,12 @@ def main():
 
     print("\n--- Notes ---")
     print("Stop method: Total Premium Stop — exit when Σ(mark_i) > Σ(entry_i) × (1 + threshold).")
-    print("AvgSLLoss  = mean net P&L on stop-loss exits (negative = loss).")
-    print("AvgEODLoss = mean net P&L on losing EOD exits (negative = loss).")
-    print("Tighter threshold → more SL hits but smaller losses when they occur.")
-    print("Look for the threshold where Sharpe peaks on TEST without a big EV drop.")
+    print("Slippage model: passive ₹0.75 floor (entry/EOD/PT), aggressive ₹3.00 floor (SL exits).")
+    print("Each SL exit costs ~₹300 extra in slippage vs an EOD exit — SL# drives cost.")
+    print("AvgSLLoss  = mean net P&L on stop-loss exits (includes ₹3.00 aggressive slippage).")
+    print("AvgEODLoss = mean net P&L on losing EOD exits (includes ₹0.75 passive slippage).")
+    print("Wider threshold → fewer SL hits (cheaper) but larger loss when they do trigger.")
+    print("Look for the threshold where Sharpe peaks on TEST — balance SL freq vs loss size.")
     print(f"Train cutoff: {TRAIN_CUTOFF}")
 
 

@@ -32,6 +32,22 @@ struct IronButterflyConfig {
     // Entry/exit timing (IST wall-clock)
     int     entry_hour{9};   int entry_min{30};
     int     exit_hour{14};   int exit_min{0};
+
+    // Kill-switch: flash-close with aggressive fills if MTM loss exceeds this ₹ amount.
+    // 0 = disabled. Checked before the percentage-based SL on every bar.
+    float   kill_switch_loss{0.0f};
+
+    // Minimum combined net credit (₹, per-unit × lot_size) to enter.
+    // Skips thin-premium days where risk/reward is poor. 0 = disabled.
+    float   min_entry_credit{0.0f};
+
+    // Gap filter: skip if |spot_open - prev_close| / prev_close > this fraction.
+    // 0.01 = 1% gap. 0 = disabled.
+    float   max_open_gap_pct{0.0f};
+
+    // VIX lot scaling: trade 2 lots when vix_open > this threshold, else 1 lot.
+    // 0 = disabled (always 1 lot).
+    float   vix_lot_scale_threshold{0.0f};
 };
 
 // 0DTE NIFTY iron butterfly.
@@ -50,6 +66,7 @@ public:
 private:
     void try_enter(const BarEvent& bar, Portfolio& port, const ExecutionSimulator& sim);
     void check_profit_target(const BarEvent& bar, Portfolio& port, const ExecutionSimulator& sim);
+    void check_kill_switch(const BarEvent& bar, Portfolio& port, const ExecutionSimulator& sim);
     void check_stop_loss(const BarEvent& bar, Portfolio& port, const ExecutionSimulator& sim);
     void close_at(const BarEvent& bar, Portfolio& port, const ExecutionSimulator& sim,
                   ExitReason reason);
@@ -64,6 +81,7 @@ private:
     int64_t                          entry_ts_ms_{0};
     int64_t                          exit_ts_ms_{0};
     int64_t                          expiry_ts_ms_{0};  // 15:30 IST — for hours_left calc
+    int32_t                          n_lots_{1};        // VIX-scaled lot multiplier
 };
 
 } // namespace alpha::backtest

@@ -14,6 +14,7 @@ struct BacktestMetrics {
     int32_t total_trades{0};          // excludes no_entry days
     int32_t winning_trades{0};
     int32_t stop_loss_exits{0};
+    int32_t kill_switch_exits{0};
     int32_t profit_target_exits{0};
     int32_t eod_exits{0};
     int32_t no_entry_days{0};

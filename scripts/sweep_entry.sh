@@ -19,8 +19,10 @@ SLIP=0.005
 SL=0.30
 PT=0.70
 PE_EXTRA=0
+MIN_SLIP_PASSIVE=0.75
+MIN_SLIP_AGGR=3.00
 
-ENTRY_TIMES=("9:30" "10:00" "10:15" "10:30" "11:00")
+ENTRY_TIMES=("9:30" "9:35" "9:40" "9:45" "9:50" "9:55" "10:00")
 
 echo "=== Entry time sweep (VIX_CAP=${VIX_CAP}, SL=${SL}, PT=${PT}): ${ENTRY_TIMES[*]} ==="
 echo ""
@@ -33,7 +35,7 @@ for ENTRY in "${ENTRY_TIMES[@]}"; do
         "$TRUEDATA" "$SPOT" "$FROM" "$TO" \
         "$WING" "$SL" "$SLIP" "$OUT" "$EXIT_TIME" \
         "$VIX_CAP" "$VIX_FLOOR" "$DELTA" "$PT" \
-        "$PE_EXTRA" "$ENTRY"
+        "$PE_EXTRA" "$ENTRY" "$MIN_SLIP_PASSIVE" "$MIN_SLIP_AGGR"
     echo ""
 done
 

@@ -17,10 +17,14 @@ VIX_FLOOR=15
 DELTA=0.05
 SLIP=0.005
 PT=0.70
+PE_EXTRA=0
+ENTRY="9:30"
+MIN_SLIP_PASSIVE=0.75
+MIN_SLIP_AGGR=3.00
 
 SL_VALUES=(0.20 0.30 0.40 0.50 0.60 0.75 1.00)
 
-echo "=== SL sweep (VIX_CAP=${VIX_CAP}, PT=${PT}): ${SL_VALUES[*]} ==="
+echo "=== SL sweep (VIX_CAP=${VIX_CAP}, PT=${PT}, passive≥₹${MIN_SLIP_PASSIVE}, aggr≥₹${MIN_SLIP_AGGR}): ${SL_VALUES[*]} ==="
 echo ""
 
 for SL in "${SL_VALUES[@]}"; do
@@ -30,7 +34,8 @@ for SL in "${SL_VALUES[@]}"; do
     "$BINARY" backtest \
         "$TRUEDATA" "$SPOT" "$FROM" "$TO" \
         "$WING" "$SL" "$SLIP" "$OUT" "$EXIT_TIME" \
-        "$VIX_CAP" "$VIX_FLOOR" "$DELTA" "$PT"
+        "$VIX_CAP" "$VIX_FLOOR" "$DELTA" "$PT" \
+        "$PE_EXTRA" "$ENTRY" "$MIN_SLIP_PASSIVE" "$MIN_SLIP_AGGR"
     echo ""
 done
 

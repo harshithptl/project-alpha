@@ -16,6 +16,8 @@ struct RunnerConfig {
     std::chrono::year_month_day from_date;
     std::chrono::year_month_day to_date;
     float                       slippage_rate{0.005f};
+    float                       min_slip_passive{0.75f};
+    float                       min_slip_aggr{3.00f};
 };
 
 // Orchestrates the full backtest loop over all expiry days in [from_date, to_date].

@@ -610,32 +610,50 @@ static int cmd_backtest(int argc, char** argv) {
         }
     }
 
-    spdlog::info("Backtest: {} → {}  wing={}  delta={:.2f}  sl={:.0f}%  pt={:.0f}%  "
-                 "pe_extra={}  slip={:.1f}%  "
+    const float min_slip_passive      = argc >= 17 ? std::stof(argv[16]) : 0.75f;
+    const float min_slip_aggr         = argc >= 18 ? std::stof(argv[17]) : 3.00f;
+    const float kill_switch_loss      = argc >= 19 ? std::stof(argv[18]) : 0.0f;
+    const float min_entry_credit      = argc >= 20 ? std::stof(argv[19]) : 0.0f;
+    const float max_open_gap_pct      = argc >= 21 ? std::stof(argv[20]) : 0.0f;
+    const float vix_lot_scale_thresh  = argc >= 22 ? std::stof(argv[21]) : 0.0f;
+
+    spdlog::info("Backtest: {} → {}  wing={}  delta={:.2f}  sl={:.0f}%  pt={:.0f}%  ks=₹{:.0f}  "
+                 "min_credit=₹{:.0f}  gap={:.1f}%  lot_scale_vix={:.1f}  "
+                 "pe_extra={}  slip={:.1f}%(passive≥₹{:.2f} aggr≥₹{:.2f})  "
                  "entry={}:{:02d}IST  exit={}:{:02d}IST  vix=[{:.1f},{:.1f}]  lot_size=calendar  out={}",
                  argv[3], argv[4], wing_width == 0 ? "delta" : std::to_string(wing_width),
                  delta_target,
                  stop_loss * 100.0f,
                  profit_target_pct * 100.0f,
+                 kill_switch_loss,
+                 min_entry_credit,
+                 max_open_gap_pct * 100.0f,
+                 vix_lot_scale_thresh,
                  pe_wing_extra,
                  slippage * 100.0f,
+                 min_slip_passive,
+                 min_slip_aggr,
                  entry_hour, entry_min,
                  exit_hour, exit_min,
                  vix_floor, vix_cap,
                  out_dir.string());
 
     alpha::backtest::IronButterflyConfig cfg{
-        .wing_width        = wing_width,
-        .delta_target      = delta_target,
-        .stop_loss_pct     = stop_loss,
-        .profit_target_pct = profit_target_pct,
-        .vix_floor         = vix_floor,
-        .vix_abs_cap       = vix_cap,
-        .pe_wing_extra     = pe_wing_extra,
-        .entry_hour        = entry_hour,
-        .entry_min         = entry_min,
-        .exit_hour         = exit_hour,
-        .exit_min          = exit_min,
+        .wing_width               = wing_width,
+        .delta_target             = delta_target,
+        .stop_loss_pct            = stop_loss,
+        .profit_target_pct        = profit_target_pct,
+        .vix_floor                = vix_floor,
+        .vix_abs_cap              = vix_cap,
+        .pe_wing_extra            = pe_wing_extra,
+        .entry_hour               = entry_hour,
+        .entry_min                = entry_min,
+        .exit_hour                = exit_hour,
+        .exit_min                 = exit_min,
+        .kill_switch_loss         = kill_switch_loss,
+        .min_entry_credit         = min_entry_credit,
+        .max_open_gap_pct         = max_open_gap_pct,
+        .vix_lot_scale_threshold  = vix_lot_scale_thresh,
     };
     alpha::backtest::IronButterfly strategy{cfg};
 
@@ -645,7 +663,9 @@ static int cmd_backtest(int argc, char** argv) {
         .underlying    = "NIFTY",
         .from_date     = from_date,
         .to_date       = to_date,
-        .slippage_rate = slippage,
+        .slippage_rate   = slippage,
+        .min_slip_passive = min_slip_passive,
+        .min_slip_aggr    = min_slip_aggr,
     };
 
     alpha::backtest::BacktestRunner runner;
