@@ -78,3 +78,8 @@ data/.session.json
 
 # macOS
 .DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/

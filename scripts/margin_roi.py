@@ -26,7 +26,7 @@ from collections import defaultdict
 from pathlib import Path
 from lib.metrics import max_drawdown
 
-TRADES_PATH = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("data/backtest/final_v2/trades.csv")
+TRADES_PATH = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("data/backtest/final_v4/trades.csv")
 
 # ── Margin model parameters (tune these to match your broker) ──────────────
 SPAN_RATE     = 0.10   # 10% of notional per leg (SEBI SPAN, ATM options)

@@ -24,6 +24,10 @@ public:
 
     [[nodiscard]] bool has_date(std::chrono::year_month_day date) const noexcept;
 
+    // Close of the most recent trading day strictly before `date`.
+    // Returns 0.0f if no prior data found within 10 calendar days.
+    [[nodiscard]] float prev_close_before(std::chrono::year_month_day date) const noexcept;
+
 private:
     // key = days since 1970-01-01 for O(1) lookup
     std::unordered_map<int32_t, std::vector<fetcher::CandleRecord>> by_date_;

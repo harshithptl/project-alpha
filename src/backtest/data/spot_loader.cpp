@@ -111,4 +111,14 @@ bool SpotLoader::has_date(year_month_day date) const noexcept {
     return by_date_.contains(date_key(date));
 }
 
+float SpotLoader::prev_close_before(year_month_day date) const noexcept {
+    auto d = sys_days{date};
+    for (int i = 0; i < 10; ++i) {
+        d -= days{1};
+        auto bars = bars_for(year_month_day{d});
+        if (!bars.empty()) return bars.back().close;
+    }
+    return 0.0f;
+}
+
 } // namespace alpha::backtest

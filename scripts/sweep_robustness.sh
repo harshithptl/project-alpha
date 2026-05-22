@@ -17,7 +17,7 @@ echo ""
 for VF in "${VIX_FLOORS[@]}"; do
     for GAP in "${GAP_THRESHOLDS[@]}"; do
         TAG="vix${VF}_gap$(echo "$GAP" | tr '.' '_')"
-        OUT="data/backtest/sweep_robustness/$TAG"
+        OUT="data/backtest/sweep_robustness_v4/$TAG"
         "$BINARY" backtest \
             "$TRUEDATA" "$SPOT" "$FROM" "$TO" \
             "$WING" "$SL" "$SLIP" "$OUT" "$EXIT_TIME" \
@@ -29,4 +29,4 @@ for VF in "${VIX_FLOORS[@]}"; do
 done
 
 echo ""
-echo "=== Grid done. Run: python3 scripts/robustness_analysis.py ==="
+echo "=== Grid done. Run: python3 scripts/robustness_analysis.py data/backtest/sweep_robustness_v4 ==="
