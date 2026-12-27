@@ -18,8 +18,8 @@ struct BacktestMetrics {
     int32_t profit_target_exits{0};
     int32_t eod_exits{0};
     int32_t no_entry_days{0};
-    int32_t max_drawdown_duration{0}; // longest consecutive streak of trades below prior equity peak
-    int32_t max_drawdown_days{0};     // calendar days from first to last trade in that streak
+    int32_t max_drawdown_duration{0}; // longest run of consecutive expiry weeks below prior equity peak
+    int32_t max_drawdown_days{0};     // calendar days from first to last week in that run
 };
 
 class MetricsCalculator {

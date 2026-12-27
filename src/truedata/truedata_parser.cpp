@@ -177,11 +177,42 @@ parse_file(const std::filesystem::path& path, int target_yyyymmdd) {
     return records;
 }
 
+// ─── file index ───────────────────────────────────────────────────────────────
+
+FileIndex build_file_index(const std::filesystem::path& truedata_dir,
+                           std::string_view             underlying) {
+    FileIndex index;
+    const std::string prefix{underlying};
+    for (const auto& entry : std::filesystem::directory_iterator(truedata_dir)) {
+        if (!entry.is_regular_file()) continue;
+        const auto& fpath = entry.path();
+        if (fpath.extension() != ".csv") continue;
+        const auto stem = fpath.stem().string();
+        if (!stem.starts_with(prefix)) continue;
+
+        // Expiry YYMMDD starts right after the underlying prefix (e.g. after "NIFTY").
+        if (stem.size() < prefix.size() + 6) continue;
+        const char* yy = stem.data() + prefix.size();
+        const int expiry_yyyymmdd = (2000 + parse_int_n(yy, 2)) * 10000
+                                  + parse_int_n(yy + 2, 2) * 100
+                                  + parse_int_n(yy + 4, 2);
+        index.files.push_back({expiry_yyyymmdd, fpath});
+    }
+    return index;
+}
+
 // ─── load_day ─────────────────────────────────────────────────────────────────
 
 std::expected<DayStore, Error>
 load_day(const std::filesystem::path&               truedata_dir,
          std::string_view                           underlying,
+         std::chrono::year_month_day                trading_date,
+         std::optional<std::chrono::year_month_day> expiry_filter) {
+    return load_day(build_file_index(truedata_dir, underlying), trading_date, expiry_filter);
+}
+
+std::expected<DayStore, Error>
+load_day(const FileIndex&                           index,
          std::chrono::year_month_day                trading_date,
          std::optional<std::chrono::year_month_day> expiry_filter) {
     // Target date as integer for fast filename comparison and row filtering.
@@ -196,37 +227,23 @@ load_day(const std::filesystem::path&               truedata_dir,
           + static_cast<unsigned>(expiry_filter->day())
         : 0;
 
-    // Scan the flat trueData directory.
-    // Only keep files whose expiry (YYMMDD in filename) >= trading_date —
+    // Only keep files whose expiry >= trading_date —
     // files whose contract expired before the target date have no bars for it.
-    const std::string prefix{underlying};
     std::vector<std::filesystem::path> files;
-    for (const auto& entry : std::filesystem::directory_iterator(truedata_dir)) {
-        if (!entry.is_regular_file()) continue;
-        const auto& fpath = entry.path();
-        if (fpath.extension() != ".csv") continue;
-        const auto stem = fpath.stem().string();
-        if (!stem.starts_with(prefix)) continue;
-
-        // Expiry YYMMDD starts right after the underlying prefix (e.g. after "NIFTY").
-        if (stem.size() < prefix.size() + 6) continue;
-        const char* yy = stem.data() + prefix.size();
-        const int expiry_yyyymmdd = (2000 + parse_int_n(yy, 2)) * 10000
-                                  + parse_int_n(yy + 2, 2) * 100
-                                  + parse_int_n(yy + 4, 2);
-        if (expiry_yyyymmdd < target_yyyymmdd) continue;
-        if (expiry_filter_yyyymmdd != 0 && expiry_yyyymmdd != expiry_filter_yyyymmdd) continue;
-
-        files.push_back(fpath);
+    for (const auto& f : index.files) {
+        if (f.expiry_yyyymmdd < target_yyyymmdd) continue;
+        if (expiry_filter_yyyymmdd != 0 && f.expiry_yyyymmdd != expiry_filter_yyyymmdd) continue;
+        files.push_back(f.path);
     }
 
     DayStore store;
     store.trading_date = trading_date;
     if (files.empty()) return store;
 
-    // Launch all parses in parallel. On macOS, std::async(launch::async) is backed
-    // by libdispatch (GCD) — tasks are queued into a bounded thread pool, so
-    // launching N futures for N files does not spawn N raw threads simultaneously.
+    // Launch all parses in parallel. With libc++ (Homebrew LLVM and Apple Clang),
+    // std::async(std::launch::async) starts a new thread for every call; it does not
+    // use a thread pool. A 0DTE day is ~200 files, so ~200 short-lived threads per
+    // day. A fixed pool of worker threads would avoid that creation cost.
     struct Parsed {
         InstrumentMeta         meta;
         std::vector<CandleRecord> bars;

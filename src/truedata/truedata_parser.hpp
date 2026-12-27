@@ -36,13 +36,33 @@ struct DayStore {
     std::vector<Series> series;  // sorted: strike ASC, CE(0) before PE(1)
 };
 
-// Scan the flat trueData directory, filter files by underlying prefix and
-// expiry >= trading_date, then parse all matching files in parallel
-// (std::async / GCD thread pool on macOS), extracting only bars for trading_date.
+// The trueData CSVs that belong to one underlying, with the contract expiry
+// (YYMMDD in the filename) decoded once. Listing a ~60K-file directory costs
+// ~20 ms, so a multi-day backtest builds this once instead of once per day.
+struct FileIndex {
+    struct Entry {
+        int                   expiry_yyyymmdd;
+        std::filesystem::path path;
+    };
+    std::vector<Entry> files;  // directory order
+};
+
+// List truedata_dir once and keep the .csv files whose names start with underlying.
+[[nodiscard]] FileIndex
+build_file_index(const std::filesystem::path& truedata_dir, std::string_view underlying);
+
+// From the index, take files whose expiry >= trading_date, then parse them in
+// parallel (one std::async task per file), extracting only bars for trading_date.
 // Returns a DayStore with a single arena allocation covering all parsed bars.
 //
 // expiry_filter: when set, only load files whose contract expiry == expiry_filter.
-// For 0DTE backtesting pass trading_date — reduces files scanned from ~60K to ~200.
+// For 0DTE backtesting pass trading_date — reduces files parsed from ~60K to ~200.
+[[nodiscard]] std::expected<DayStore, Error>
+load_day(const FileIndex&                           index,
+         std::chrono::year_month_day                trading_date,
+         std::optional<std::chrono::year_month_day> expiry_filter = std::nullopt);
+
+// Convenience for a single day: builds the index, then loads.
 [[nodiscard]] std::expected<DayStore, Error>
 load_day(const std::filesystem::path&              truedata_dir,
          std::string_view                          underlying,
