@@ -9,7 +9,7 @@
 
 A production-grade C++26 quantitative trading stack for the Indian options market. Two halves:
 
-1. **Backtesting engine** — event-driven simulator over 6+ years of intraday NIFTY option-chain and spot data. Runs a full 333-expiry-day backtest in ~3 seconds via mmap + `std::from_chars` + parallel ingestion.
+1. **Backtesting engine** — event-driven simulator over 6+ years of intraday NIFTY option-chain and spot data. Runs a full 333-expiry-day backtest (~60K CSV files, 8.8 GB) in about 4 seconds on an Apple M4 (Release build, warm page cache) via mmap + `std::from_chars` + parallel per-file parsing. The data directory is listed once per run; listing it once per day had made the run take about 11 seconds.
 2. **Data pipeline** — Zerodha Kite Connect ingestion (auth, instrument registry, daily chain fetch) feeding a TrueData-format archive. Daily automation via launchd.
 
 ```
@@ -48,7 +48,7 @@ Kite Connect (live, daily) ─┘    ├─ BarMerger (spot + chain)        │
 | Total net P&L | ₹1,21,466 |
 | EV / trade | ₹832 |
 | Sharpe (capital-deployed, weekly) | 0.82 |
-| Max drawdown | ₹35,285 (73-week recovery) |
+| Max drawdown | ₹35,285 (longest stretch below the prior equity peak: 143 expiry weeks, about 2.7 years) |
 | P(losing year) — bootstrap | 19.8% |
 
 ### Robustness

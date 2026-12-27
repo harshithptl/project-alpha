@@ -91,10 +91,11 @@ def core_metrics(trades: list[dict]) -> dict:
     complete weekly P&L series (no-entry weeks contribute 0), which gives
     the capital-deployed Sharpe.  EV, WinRate, and N count only actual trades.
 
-    Why the full series for Sharpe: passing only 65 active trades over
-    6 years with √52 would treat them as 65 consecutive weeks (~1.25 years),
-    compressing the time denominator and inflating Sharpe.  Including the
-    ~263 zero-P&L weeks gives the correct annualised figure.
+    Why the full series for Sharpe: passing only the active trades with √52
+    would treat them as consecutive weeks, compressing ~6 years of calendar
+    time into however many weeks were traded and inflating Sharpe.  Including
+    the zero-P&L no-entry weeks gives the correct annualised figure.  The C++
+    MetricsCalculator uses the same method, so both report the same Sharpe.
     """
     active = [t for t in trades if t["exit_reason"] != "no_entry"]
     if not active:

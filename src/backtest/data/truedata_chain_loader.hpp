@@ -1,5 +1,6 @@
 #pragma once
 #include "i_chain_loader.hpp"
+#include "../../truedata/truedata_parser.hpp"
 #include <filesystem>
 #include <string>
 
@@ -7,15 +8,15 @@ namespace alpha::backtest {
 
 class TrueDataChainLoader final : public IChainLoader {
 public:
-    TrueDataChainLoader(std::filesystem::path data_dir, std::string underlying = "NIFTY")
-        : data_dir_(std::move(data_dir)), underlying_(std::move(underlying)) {}
+    // Lists data_dir once here; every load_day() reuses that listing.
+    TrueDataChainLoader(const std::filesystem::path& data_dir, std::string_view underlying = "NIFTY")
+        : index_(truedata::build_file_index(data_dir, underlying)) {}
 
     [[nodiscard]] std::expected<truedata::DayStore, Error>
     load_day(std::chrono::year_month_day date) const override;
 
 private:
-    std::filesystem::path data_dir_;
-    std::string           underlying_;
+    truedata::FileIndex index_;
 };
 
 } // namespace alpha::backtest
